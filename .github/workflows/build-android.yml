@@ -1,0 +1,107 @@
+name: Build and Verify MOTAWERI Android APK
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'android-app/**'
+      - '.github/workflows/build-android.yml'
+  workflow_dispatch:
+
+jobs:
+  build-android-debug:
+    name: Build, Test, Lint, Sign & Verify MOTAWERI-debug.apk
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android-app
+
+    steps:
+      - name: 1. Checkout repository
+        uses: actions/checkout@v4
+
+      - name: 2. Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: 3. Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: 4. Install Android Platform 36 and Build Tools 36.0.0
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platform-tools" "platforms;android-36" "build-tools;35.0.0" "build-tools;36.0.0"
+
+      - name: 5. Set up Gradle cache and executable permissions
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: 6. Verify Gradle wrapper and project dependency resolution
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --version
+          ./gradlew :app:dependencies --configuration debugCompileClasspath --no-daemon > /dev/null
+
+      - name: 7. Run unit tests (testDebugUnitTest)
+        run: ./gradlew --no-daemon testDebugUnitTest
+
+      - name: 8. Run Android Lint (lintDebug)
+        run: ./gradlew --no-daemon lintDebug
+
+      - name: 9. Assemble debug APK (assembleDebug)
+        run: ./gradlew --no-daemon assembleDebug
+
+      - name: 10. Prepare MOTAWERI-debug.apk artifact
+        run: |
+          SRC_APK="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$SRC_APK" ]; then
+            echo "ERROR: Expected APK not found at $SRC_APK"
+            exit 1
+          fi
+          cp "$SRC_APK" "MOTAWERI-debug.apk"
+          test -r "MOTAWERI-debug.apk"
+
+      - name: 11. Verify APK signature with apksigner
+        run: |
+          APKSIGNER="${ANDROID_HOME}/build-tools/36.0.0/apksigner"
+          "$APKSIGNER" verify --verbose --print-certs MOTAWERI-debug.apk
+
+      - name: 12. Inspect APK badging and ABI with aapt2
+        run: |
+          AAPT2="${ANDROID_HOME}/build-tools/36.0.0/aapt2"
+          "$AAPT2" dump badging MOTAWERI-debug.apk | head -n 20
+
+      - name: 13. Compute SHA-256 and exact file size
+        id: apk_meta
+        run: |
+          SHA256=$(sha256sum MOTAWERI-debug.apk | awk '{print $1}')
+          BYTES=$(stat -c%s MOTAWERI-debug.apk)
+          MB=$(awk "BEGIN {printf \"%.2f\", $BYTES/1048576}")
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          echo "bytes=${BYTES}" >> "$GITHUB_OUTPUT"
+          echo "mb=${MB}" >> "$GITHUB_OUTPUT"
+          echo "MOTAWERI-debug.apk -> ${BYTES} bytes (${MB} MB), sha256=${SHA256}"
+
+      - name: 14. Upload MOTAWERI-debug.apk and test/lint reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: MOTAWERI-debug-apk
+          path: |
+            android-app/MOTAWERI-debug.apk
+            android-app/app/build/reports/tests/testDebugUnitTest/
+            android-app/app/build/reports/lint-results-debug.html
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: 15. Write verification summary
+        run: |
+          {
+            echo "## MOTAWERI Android Debug Build Summary"
+            echo "- **Artifact:** \`MOTAWERI-debug-apk\` (\`MOTAWERI-debug.apk\`)"
+            echo "- **Size:** ${{ steps.apk_meta.outputs.bytes }} bytes (${{ steps.apk_meta.outputs.mb }} MB)"
+            echo "- **SHA-256:** \`${{ steps.apk_meta.outputs.sha256 }}\`"
+            echo "- **Signing:** Verified via Android Build Tools 36.0.0 \`apksigner verify\`"
+          } >> "$GITHUB_STEP_SUMMARY"

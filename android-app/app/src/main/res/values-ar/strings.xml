@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">مُطوّري | MOTAWERI</string>
+    <string name="channel_job_updates_name">تحديثات مهام وبناء بَنْجَر</string>
+    <string name="channel_job_updates_desc">إشعارات مراحل تطوير التطبيق والاختبارات وتجهيز APK والمواقع</string>
+</resources>

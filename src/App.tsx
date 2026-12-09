@@ -39,6 +39,14 @@ export default function App() {
   const [viewingSpecJob, setViewingSpecJob] = useState<ProjectJob | null>(null);
   const [viewingTestReportJob, setViewingTestReportJob] = useState<ProjectJob | null>(null);
 
+  const parseJsonIfValid = async <T,>(res: Response): Promise<T | null> => {
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return null;
+    }
+    return (await res.json()) as T;
+  };
+
   // 1. Initial Load: Users and Quotas
   useEffect(() => {
     const fetchInitial = async () => {
@@ -49,17 +57,21 @@ export default function App() {
         ]);
 
         if (usersRes.ok) {
-          const usersData: UserAccount[] = await usersRes.json();
-          setUsers(usersData);
-          if (usersData.length > 0) {
-            // Default to VIP client or Owner
-            setCurrentUser(usersData[2] || usersData[0]);
+          const usersData = await parseJsonIfValid<UserAccount[]>(usersRes);
+          if (usersData) {
+            setUsers(usersData);
+            if (usersData.length > 0) {
+              // Default to VIP client or Owner
+              setCurrentUser(usersData[2] || usersData[0]);
+            }
           }
         }
 
         if (quotasRes.ok) {
-          const qData: PlatformQuotas = await quotasRes.json();
-          setQuotas(qData);
+          const qData = await parseJsonIfValid<PlatformQuotas>(quotasRes);
+          if (qData) {
+            setQuotas(qData);
+          }
         }
       } catch (err) {
         console.error('Error fetching initial app data:', err);
@@ -75,7 +87,8 @@ export default function App() {
     try {
       const res = await fetch(`/api/projects?userId=${currentUser.id}&role=${currentUser.role}`);
       if (res.ok) {
-        const projs: Project[] = await res.json();
+        const projs = await parseJsonIfValid<Project[]>(res);
+        if (!projs) return;
         setProjects(projs);
         if (projs.length > 0) {
           // If current selected project is still in list, keep it, else select first
@@ -105,8 +118,10 @@ export default function App() {
     try {
       const res = await fetch(`/api/projects/${selectedProject.id}/messages`);
       if (res.ok) {
-        const list: ChatMessage[] = await res.json();
-        setMessages(list);
+        const list = await parseJsonIfValid<ChatMessage[]>(res);
+        if (list) {
+          setMessages(list);
+        }
       }
     } catch (err) {
       console.error('Error fetching messages:', err);
@@ -248,10 +263,13 @@ export default function App() {
       }),
     });
     if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'فشل إنشاء المشروع');
+      const err = await parseJsonIfValid<{ error?: string }>(res);
+      throw new Error(err?.error || 'فشل إنشاء المشروع');
     }
-    const created: Project = await res.json();
+    const created = await parseJsonIfValid<Project>(res);
+    if (!created) {
+      throw new Error('استجابة غير صالحة من الخادم');
+    }
     await fetchProjects();
     setSelectedProject(created);
     setOwnerTab('CHAT');

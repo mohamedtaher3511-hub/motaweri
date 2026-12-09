@@ -69,7 +69,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       if (!project.currentJobId) return;
       try {
         const res = await fetch(`/api/agent/jobs/${project.currentJobId}`);
-        if (res.ok) {
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
           const data: ProjectJob = await res.json();
           setActiveJob(data);
         }

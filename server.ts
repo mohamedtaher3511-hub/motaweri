@@ -1,7 +1,10 @@
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 import { store } from './src/server/store.ts';
 import { BanjarAgent } from './src/server/agent.ts';
 import { BuildEngine } from './src/server/buildEngine.ts';
@@ -388,6 +391,11 @@ async function startServer() {
     store.messages.set(project.id, messages);
 
     res.json(project);
+  });
+
+  // Ensure unmatched /api/* routes always return JSON instead of SPA HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API route not found' });
   });
 
   // -------------------------------------------------------------

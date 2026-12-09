@@ -1,0 +1,3 @@
+-keep class com.motaweri.app.data.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**

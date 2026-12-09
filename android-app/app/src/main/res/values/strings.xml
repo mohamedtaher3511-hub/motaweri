@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">MOTAWERI | مُطوّري</string>
+    <string name="channel_job_updates_name">BANJAR Build &amp; Task Updates</string>
+    <string name="channel_job_updates_desc">Notifications for project milestones, tests, and APK/Web delivery</string>
+</resources>
