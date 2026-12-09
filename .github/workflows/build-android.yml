@@ -18,16 +18,16 @@ jobs:
 
     steps:
       - name: 1. Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: 2. Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
 
       - name: 3. Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
 
       - name: 4. Install Android Platform 36 and Build Tools 36.0.0
         run: |
@@ -35,12 +35,13 @@ jobs:
           sdkmanager "platform-tools" "platforms;android-36" "build-tools;35.0.0" "build-tools;36.0.0"
 
       - name: 5. Set up Gradle cache and executable permissions
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
         with:
           cache-read-only: false
 
       - name: 6. Verify Gradle wrapper and project dependency resolution
         run: |
+          rm -f local.properties
           chmod +x ./gradlew
           ./gradlew --version
           ./gradlew :app:dependencies --configuration debugCompileClasspath --no-daemon > /dev/null
@@ -86,7 +87,7 @@ jobs:
           echo "MOTAWERI-debug.apk -> ${BYTES} bytes (${MB} MB), sha256=${SHA256}"
 
       - name: 14. Upload MOTAWERI-debug.apk and test/lint reports
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: MOTAWERI-debug-apk
           path: |
