@@ -1,6 +1,6 @@
 {
-  "name": "",
-  "description": "",
+  "name": "مُطوّري | MOTAWERI",
+  "description": "منصة مُطوّري لإنشاء وتطوير تطبيقات Android ومواقع الويب باستخدام وكيل البرمجة المستقل بَنْجَر (BANJAR).",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
