@@ -68,7 +68,9 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     const fetchJob = async () => {
       if (!project.currentJobId) return;
       try {
-        const res = await fetch(`/api/agent/jobs/${project.currentJobId}`);
+        const res = await fetch(`/api/agent/jobs/${project.currentJobId}`, {
+          headers: { 'X-Motaweri-User-Id': currentUser.id },
+        });
         const contentType = res.headers.get('content-type') || '';
         if (res.ok && contentType.includes('application/json')) {
           const data: ProjectJob = await res.json();
@@ -82,7 +84,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     fetchJob();
     interval = setInterval(fetchJob, 2000);
     return () => clearInterval(interval);
-  }, [project.currentJobId]);
+  }, [project.currentJobId, currentUser.id]);
 
   // Scroll to bottom on messages update
   useEffect(() => {

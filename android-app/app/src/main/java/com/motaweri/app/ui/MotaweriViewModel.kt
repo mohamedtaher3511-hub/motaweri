@@ -15,6 +15,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.motaweri.app.MotaweriApp
 import com.motaweri.app.R
+import com.motaweri.app.data.ApiClientException
+import com.motaweri.app.data.ApiErrorType
 import com.motaweri.app.data.AppNotification
 import com.motaweri.app.data.ChatMessage
 import com.motaweri.app.data.JobStatus
@@ -96,6 +98,41 @@ class MotaweriViewModel(application: Application) : AndroidViewModel(application
         connectAndLoadUsers()
     }
 
+    private fun formatError(e: Exception): String {
+        val ar = _uiState.value.isArabic
+        return if (e is ApiClientException) {
+            when (e.errorType) {
+                ApiErrorType.INVALID_URL ->
+                    if (ar) "عنوان الخادم غير صالح. يجب أن يبدأ بـ https:// أو http://"
+                    else "Invalid server URL. It must start with https:// or http://"
+                ApiErrorType.AUTH_GATE_HTML ->
+                    if (ar) "العنوان أعاد بوابة تسجيل دخول المتصفح (HTML Cookie Check) بدلاً من JSON. رابط التطوير المحمي لا يسمح باتصال تطبيق Android مباشرة؛ استخدم رابط خدمة منشورة أو خادماً متاحاً بدون بوابة المتصفح."
+                    else "Server returned browser cookie-check HTML instead of API JSON. Protected dev URL blocks mobile HTTP clients; use a public backend URL."
+                ApiErrorType.HTML_RESPONSE ->
+                    if (ar) "الخادم أعاد صفحة HTML بدلاً من JSON (${e.httpStatus ?: ""}). تحقق من رابط الخادم ومسار /api."
+                    else "Server returned HTML instead of JSON (${e.httpStatus ?: ""})."
+                ApiErrorType.EMPTY_RESPONSE ->
+                    if (ar) "استجابة الخادم فارغة (${e.httpStatus ?: ""})."
+                    else "Server returned an empty response (${e.httpStatus ?: ""})."
+                ApiErrorType.HTTP_UNAUTHORIZED ->
+                    if (ar) "غير مصرح بالوصول (${e.httpStatus ?: 401}). يرجى إعادة تسجيل الدخول."
+                    else "Unauthorized (${e.httpStatus ?: 401}). Please sign in again."
+                ApiErrorType.HTTP_NOT_FOUND ->
+                    if (ar) "المسار غير موجود على الخادم (HTTP 404). تحقق من نشر الخدمة."
+                    else "Endpoint not found on server (HTTP 404)."
+                ApiErrorType.HTTP_SERVER_ERROR ->
+                    if (ar) "خطأ داخلي في الخادم (HTTP ${e.httpStatus ?: 500})."
+                    else "Server error (HTTP ${e.httpStatus ?: 500})."
+                ApiErrorType.NETWORK_ERROR ->
+                    if (ar) "تعذر الاتصال بالخادم. تحقق من الشبكة أو عنوان الخادم."
+                    else "Network connection error. Check internet or server URL."
+                else -> e.message
+            }
+        } else {
+            e.message ?: if (ar) "تعذر الاتصال بالخادم" else "Connection failed"
+        }
+    }
+
     fun connectAndLoadUsers() {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
@@ -105,6 +142,7 @@ class MotaweriViewModel(application: Application) : AndroidViewModel(application
                     api.fetchUsers()
                 }
                 val restoredUser = savedUserId?.let { id -> users.firstOrNull { it.id == id } }
+                api.currentUserId = restoredUser?.id
                 _uiState.update {
                     it.copy(
                         isLoading = false,
@@ -122,7 +160,7 @@ class MotaweriViewModel(application: Application) : AndroidViewModel(application
                     it.copy(
                         isLoading = false,
                         connectionOk = false,
-                        errorMessage = e.message ?: "Connection failed"
+                        errorMessage = formatError(e)
                     )
                 }
             }
@@ -131,6 +169,7 @@ class MotaweriViewModel(application: Application) : AndroidViewModel(application
 
     fun signIn(user: UserAccount) {
         prefs.edit().putString("logged_user_id", user.id).apply()
+        api.currentUserId = user.id
         _uiState.update { it.copy(currentUser = user, selectedProjectId = null, messages = emptyList()) }
         refreshWorkspace()
         startPolling()
@@ -138,6 +177,7 @@ class MotaweriViewModel(application: Application) : AndroidViewModel(application
 
     fun signOut() {
         pollingJob?.cancel()
+        api.currentUserId = null
         prefs.edit().remove("logged_user_id").apply()
         _uiState.update {
             it.copy(
@@ -193,7 +233,7 @@ class MotaweriViewModel(application: Application) : AndroidViewModel(application
                     refreshSelectedProjectDetails()
                 }
             } catch (e: Exception) {
-                _uiState.update { it.copy(errorMessage = e.message) }
+                _uiState.update { it.copy(errorMessage = formatError(e)) }
             }
         }
     }
@@ -237,7 +277,7 @@ class MotaweriViewModel(application: Application) : AndroidViewModel(application
                 refreshWorkspace()
                 onDone()
             } catch (e: Exception) {
-                _uiState.update { it.copy(isLoading = false, errorMessage = e.message) }
+                _uiState.update { it.copy(isLoading = false, errorMessage = formatError(e)) }
             }
         }
     }
@@ -253,7 +293,7 @@ class MotaweriViewModel(application: Application) : AndroidViewModel(application
                 }
                 refreshSelectedProjectDetails()
             } catch (e: Exception) {
-                _uiState.update { it.copy(errorMessage = e.message) }
+                _uiState.update { it.copy(errorMessage = formatError(e)) }
             }
         }
     }
@@ -264,7 +304,7 @@ class MotaweriViewModel(application: Application) : AndroidViewModel(application
                 withContext(Dispatchers.IO) { api.startConsultation(projectId) }
                 refreshWorkspace()
             } catch (e: Exception) {
-                _uiState.update { it.copy(errorMessage = e.message) }
+                _uiState.update { it.copy(errorMessage = formatError(e)) }
             }
         }
     }
@@ -275,7 +315,7 @@ class MotaweriViewModel(application: Application) : AndroidViewModel(application
                 withContext(Dispatchers.IO) { api.submitConsultation(jobId, answers) }
                 refreshWorkspace()
             } catch (e: Exception) {
-                _uiState.update { it.copy(errorMessage = e.message) }
+                _uiState.update { it.copy(errorMessage = formatError(e)) }
             }
         }
     }
@@ -286,7 +326,7 @@ class MotaweriViewModel(application: Application) : AndroidViewModel(application
                 withContext(Dispatchers.IO) { api.approveSpecAndBuild(jobId) }
                 refreshWorkspace()
             } catch (e: Exception) {
-                _uiState.update { it.copy(errorMessage = e.message) }
+                _uiState.update { it.copy(errorMessage = formatError(e)) }
             }
         }
     }
@@ -297,7 +337,7 @@ class MotaweriViewModel(application: Application) : AndroidViewModel(application
                 withContext(Dispatchers.IO) { api.togglePauseJob(jobId) }
                 refreshWorkspace()
             } catch (e: Exception) {
-                _uiState.update { it.copy(errorMessage = e.message) }
+                _uiState.update { it.copy(errorMessage = formatError(e)) }
             }
         }
     }
@@ -308,7 +348,7 @@ class MotaweriViewModel(application: Application) : AndroidViewModel(application
                 withContext(Dispatchers.IO) { api.requestAab(jobId) }
                 refreshWorkspace()
             } catch (e: Exception) {
-                _uiState.update { it.copy(errorMessage = e.message) }
+                _uiState.update { it.copy(errorMessage = formatError(e)) }
             }
         }
     }
@@ -319,7 +359,7 @@ class MotaweriViewModel(application: Application) : AndroidViewModel(application
                 withContext(Dispatchers.IO) { api.approveQuote(projectId) }
                 refreshWorkspace()
             } catch (e: Exception) {
-                _uiState.update { it.copy(errorMessage = e.message) }
+                _uiState.update { it.copy(errorMessage = formatError(e)) }
             }
         }
     }

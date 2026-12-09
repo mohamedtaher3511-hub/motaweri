@@ -1,17 +1,54 @@
 package com.motaweri.app.data
 
+import android.util.Log
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
+import java.net.URI
 import java.util.concurrent.TimeUnit
 
-class MotaweriApiClient(initialBaseUrl: String) {
+enum class ApiErrorType {
+    INVALID_URL,
+    NETWORK_ERROR,
+    AUTH_GATE_HTML,
+    HTML_RESPONSE,
+    EMPTY_RESPONSE,
+    INVALID_JSON,
+    HTTP_UNAUTHORIZED,
+    HTTP_NOT_FOUND,
+    HTTP_SERVER_ERROR,
+    HTTP_ERROR
+}
+
+class ApiClientException(
+    val errorType: ApiErrorType,
+    val httpStatus: Int? = null,
+    override val message: String,
+    val diagnosticSummary: String = ""
+) : IOException(message)
+
+class MotaweriApiClient(
+    initialBaseUrl: String,
+    private val logSink: (String) -> Unit = { msg ->
+        try {
+            Log.w("MotaweriApiClient", msg)
+        } catch (_: Throwable) {
+        }
+    }
+) {
     @Volatile
-    var baseUrl: String = initialBaseUrl.trimEnd('/')
+    var baseUrl: String = normalizeBaseUrl(initialBaseUrl)
+        set(value) {
+            field = normalizeBaseUrl(value)
+        }
+
+    @Volatile
+    var currentUserId: String? = null
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -21,49 +58,241 @@ class MotaweriApiClient(initialBaseUrl: String) {
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    private fun getJson(path: String): String {
-        val req = Request.Builder()
-            .url("$baseUrl$path")
-            .get()
-            .build()
-        client.newCall(req).execute().use { res ->
+    private fun normalizeBaseUrl(raw: String): String {
+        return raw.trim().trimEnd('/')
+    }
+
+    private fun validateAndBuildUrl(path: String): String {
+        val cleaned = normalizeBaseUrl(baseUrl)
+        if (!cleaned.startsWith("https://") && !cleaned.startsWith("http://")) {
+            throw ApiClientException(
+                errorType = ApiErrorType.INVALID_URL,
+                message = "Invalid Backend URL: must start with https:// or http://",
+                diagnosticSummary = "scheme_missing"
+            )
+        }
+        val parsed = try {
+            URI(cleaned)
+        } catch (e: Exception) {
+            throw ApiClientException(
+                errorType = ApiErrorType.INVALID_URL,
+                message = "Invalid Backend URL format",
+                diagnosticSummary = e.javaClass.simpleName
+            )
+        }
+        if (parsed.host.isNullOrBlank()) {
+            throw ApiClientException(
+                errorType = ApiErrorType.INVALID_URL,
+                message = "Invalid Backend URL: missing host",
+                diagnosticSummary = "host_missing"
+            )
+        }
+        val safePath = if (path.startsWith("/")) path else "/$path"
+        return "$cleaned$safePath"
+    }
+
+    private fun buildRequest(method: String, path: String, payload: JSONObject? = null): Request {
+        val url = validateAndBuildUrl(path)
+        val builder = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+        currentUserId?.takeIf { it.isNotBlank() }?.let { uid ->
+            builder.header("X-Motaweri-User-Id", uid)
+        }
+        if (method == "POST") {
+            val bodyStr = (payload ?: JSONObject()).toString()
+            builder.post(bodyStr.toRequestBody(jsonMediaType))
+        } else {
+            builder.get()
+        }
+        return builder.build()
+    }
+
+    private fun executeJsonPayload(method: String, path: String, payload: JSONObject? = null): String {
+        val safeLogPath = path.substringBefore('?')
+        val req = buildRequest(method, path, payload)
+
+        val response = try {
+            client.newCall(req).execute()
+        } catch (e: IOException) {
+            val diag = "$method $safeLogPath -> NETWORK_ERROR (${e.javaClass.simpleName})"
+            logSink(diag)
+            throw ApiClientException(
+                errorType = ApiErrorType.NETWORK_ERROR,
+                message = "Unable to reach server (${e.javaClass.simpleName}). Check internet or server URL.",
+                diagnosticSummary = diag
+            )
+        }
+
+        response.use { res ->
+            val status = res.code
+            val contentType = (res.header("Content-Type") ?: "").lowercase()
+            val priorCode = res.priorResponse?.code
+            val finalPath = res.request.url.encodedPath
             val body = res.body?.string() ?: ""
-            if (!res.isSuccessful) {
-                throw IOException(extractError(body, res.code))
+            val trimmed = body.trimStart()
+            val lowerPrefix = trimmed.take(32).lowercase()
+
+            val looksLikeHtml = contentType.contains("text/html") ||
+                contentType.contains("application/xhtml") ||
+                lowerPrefix.startsWith("<!doctype") ||
+                lowerPrefix.startsWith("<html")
+
+            val looksLikeAuthGate = looksLikeHtml && (
+                finalPath.contains("__cookie_check") ||
+                    body.contains("_aistudio-iframe.js") ||
+                    body.contains("<title>Cookie check</title>") ||
+                    priorCode in listOf(302, 303, 307)
+                )
+
+            if (looksLikeAuthGate) {
+                val diag = "$method $safeLogPath -> HTTP $status (prior=${priorCode ?: "-"}), CT=$contentType, AUTH_GATE_HTML"
+                logSink(diag)
+                throw ApiClientException(
+                    errorType = ApiErrorType.AUTH_GATE_HTML,
+                    httpStatus = status,
+                    message = "Server returned AI Studio browser auth gate HTML instead of API JSON (HTTP ${priorCode ?: status}). Use a public backend URL without interactive browser cookie login.",
+                    diagnosticSummary = diag
+                )
             }
-            return body
+
+            if (!res.isSuccessful) {
+                val apiError = if (!looksLikeHtml && isJsonContentTypeOrPrefix(contentType, trimmed)) {
+                    tryExtractJsonError(trimmed)
+                } else {
+                    null
+                }
+                val errorType = when (status) {
+                    401, 403 -> ApiErrorType.HTTP_UNAUTHORIZED
+                    404 -> ApiErrorType.HTTP_NOT_FOUND
+                    in 500..599 -> ApiErrorType.HTTP_SERVER_ERROR
+                    else -> ApiErrorType.HTTP_ERROR
+                }
+                val msg = when {
+                    !apiError.isNullOrBlank() -> "HTTP $status: $apiError"
+                    looksLikeHtml -> "HTTP $status: Server returned an HTML error page instead of API JSON"
+                    trimmed.isBlank() -> "HTTP $status: Empty error response from server"
+                    else -> "HTTP $status"
+                }
+                val diag = "$method $safeLogPath -> HTTP $status, CT=$contentType, $errorType"
+                logSink(diag)
+                throw ApiClientException(
+                    errorType = errorType,
+                    httpStatus = status,
+                    message = msg,
+                    diagnosticSummary = diag
+                )
+            }
+
+            if (trimmed.isBlank()) {
+                val diag = "$method $safeLogPath -> HTTP $status, CT=$contentType, EMPTY_RESPONSE"
+                logSink(diag)
+                throw ApiClientException(
+                    errorType = ApiErrorType.EMPTY_RESPONSE,
+                    httpStatus = status,
+                    message = "Server returned an empty response body (HTTP $status)",
+                    diagnosticSummary = diag
+                )
+            }
+
+            if (looksLikeHtml) {
+                val diag = "$method $safeLogPath -> HTTP $status, CT=$contentType, HTML_RESPONSE"
+                logSink(diag)
+                throw ApiClientException(
+                    errorType = ApiErrorType.HTML_RESPONSE,
+                    httpStatus = status,
+                    message = "Server returned an HTML page instead of JSON (HTTP $status)",
+                    diagnosticSummary = diag
+                )
+            }
+
+            if (contentType.isNotBlank() && !isJsonMediaType(contentType)) {
+                val diag = "$method $safeLogPath -> HTTP $status, unexpected CT=$contentType"
+                logSink(diag)
+                throw ApiClientException(
+                    errorType = ApiErrorType.INVALID_JSON,
+                    httpStatus = status,
+                    message = "Unexpected response Content-Type '$contentType' (expected application/json)",
+                    diagnosticSummary = diag
+                )
+            }
+
+            return trimmed
         }
     }
 
-    private fun postJson(path: String, payload: JSONObject): String {
-        val req = Request.Builder()
-            .url("$baseUrl$path")
-            .post(payload.toString().toRequestBody(jsonMediaType))
-            .build()
-        client.newCall(req).execute().use { res ->
-            val body = res.body?.string() ?: ""
-            if (!res.isSuccessful) {
-                throw IOException(extractError(body, res.code))
-            }
-            return body
-        }
+    private fun isJsonMediaType(contentType: String): Boolean {
+        return contentType.contains("application/json") || contentType.contains("+json")
     }
 
-    private fun extractError(body: String, code: Int): String {
+    private fun isJsonContentTypeOrPrefix(contentType: String, trimmed: String): Boolean {
+        if (isJsonMediaType(contentType)) return true
+        return trimmed.startsWith("{") || trimmed.startsWith("[")
+    }
+
+    private fun tryExtractJsonError(trimmed: String): String? {
+        if (!trimmed.startsWith("{")) return null
         return try {
-            val obj = JSONObject(body)
-            obj.optString("error").ifBlank { "HTTP $code" }
-        } catch (_: Exception) {
-            "HTTP $code"
+            JSONObject(trimmed).optString("error").takeIf { it.isNotBlank() }
+        } catch (_: JSONException) {
+            null
+        }
+    }
+
+    private fun parseJsonObject(raw: String, path: String): JSONObject {
+        if (!raw.startsWith("{")) {
+            val diag = "$path -> INVALID_JSON (expected object, len=${raw.length})"
+            logSink(diag)
+            throw ApiClientException(
+                errorType = ApiErrorType.INVALID_JSON,
+                message = "Invalid JSON object received from server",
+                diagnosticSummary = diag
+            )
+        }
+        return try {
+            JSONObject(raw)
+        } catch (e: JSONException) {
+            val diag = "$path -> JSONException (${e.javaClass.simpleName})"
+            logSink(diag)
+            throw ApiClientException(
+                errorType = ApiErrorType.INVALID_JSON,
+                message = "Malformed JSON object received from server",
+                diagnosticSummary = diag
+            )
+        }
+    }
+
+    private fun parseJsonArray(raw: String, path: String): JSONArray {
+        if (!raw.startsWith("[")) {
+            val diag = "$path -> INVALID_JSON (expected array, len=${raw.length})"
+            logSink(diag)
+            throw ApiClientException(
+                errorType = ApiErrorType.INVALID_JSON,
+                message = "Invalid JSON array received from server",
+                diagnosticSummary = diag
+            )
+        }
+        return try {
+            JSONArray(raw)
+        } catch (e: JSONException) {
+            val diag = "$path -> JSONException (${e.javaClass.simpleName})"
+            logSink(diag)
+            throw ApiClientException(
+                errorType = ApiErrorType.INVALID_JSON,
+                message = "Malformed JSON array received from server",
+                diagnosticSummary = diag
+            )
         }
     }
 
     fun checkHealth(): JSONObject {
-        return JSONObject(getJson("/api/health"))
+        val raw = executeJsonPayload("GET", "/api/health")
+        return parseJsonObject(raw, "/api/health")
     }
 
     fun fetchUsers(): List<UserAccount> {
-        val arr = JSONArray(getJson("/api/users"))
+        val raw = executeJsonPayload("GET", "/api/users")
+        val arr = parseJsonArray(raw, "/api/users")
         return buildList {
             for (i in 0 until arr.length()) {
                 val u = arr.getJSONObject(i)
@@ -85,21 +314,29 @@ class MotaweriApiClient(initialBaseUrl: String) {
     }
 
     fun fetchQuotas(): PlatformQuotas {
-        val q = JSONObject(getJson("/api/quotas"))
+        val raw = executeJsonPayload("GET", "/api/quotas")
+        val q = parseJsonObject(raw, "/api/quotas")
+        val gemini = q.optJSONObject("gemini")
+        val github = q.optJSONObject("githubActions")
+        val storage = q.optJSONObject("storage")
+        val qstash = q.optJSONObject("qstash")
         return PlatformQuotas(
-            geminiRequestsToday = q.optInt("geminiRequestsToday", 0),
-            geminiDailyLimit = q.optInt("geminiDailyLimit", 1500),
-            supabaseStorageMb = q.optDouble("supabaseStorageMb", 0.0),
-            supabaseMaxMb = q.optDouble("supabaseMaxMb", 500.0),
-            qstashMessagesToday = q.optInt("qstashMessagesToday", 0),
-            qstashDailyLimit = q.optInt("qstashDailyLimit", 500),
-            githubActionsMinutesUsed = q.optInt("githubActionsMinutesUsed", 0),
-            githubActionsMaxMinutes = q.optInt("githubActionsMaxMinutes", 2000)
+            geminiRequestsToday = gemini?.optInt("requestsToday", 0) ?: q.optInt("geminiRequestsToday", 0),
+            geminiDailyLimit = gemini?.optInt("maxRequestsPerDay", 1500) ?: q.optInt("geminiDailyLimit", 1500),
+            supabaseStorageMb = storage?.optDouble("mbUsed", 0.0) ?: q.optDouble("supabaseStorageMb", 0.0),
+            supabaseMaxMb = storage?.optDouble("maxMb", 5120.0) ?: q.optDouble("supabaseMaxMb", 500.0),
+            qstashMessagesToday = qstash?.optInt("messagesToday", 0) ?: q.optInt("qstashMessagesToday", 0),
+            qstashDailyLimit = qstash?.optInt("dailyLimit", 500) ?: q.optInt("qstashDailyLimit", 500),
+            githubActionsMinutesUsed = github?.optInt("minutesUsedThisMonth", 0) ?: q.optInt("githubActionsMinutesUsed", 0),
+            githubActionsMaxMinutes = github?.optInt("maxFreeMinutes", 2000) ?: q.optInt("githubActionsMaxMinutes", 2000)
         )
     }
 
     fun fetchProjects(userId: String, role: UserRole): List<Project> {
-        val arr = JSONArray(getJson("/api/projects?userId=$userId&role=${role.name}"))
+        currentUserId = userId
+        val path = "/api/projects?userId=$userId"
+        val raw = executeJsonPayload("GET", path)
+        val arr = parseJsonArray(raw, "/api/projects")
         return buildList {
             for (i in 0 until arr.length()) {
                 add(parseProject(arr.getJSONObject(i)))
@@ -113,16 +350,21 @@ class MotaweriApiClient(initialBaseUrl: String) {
         description: String,
         platform: PlatformType
     ): Project {
+        currentUserId = userId
+        val apiPlatform = if (platform == PlatformType.WEB) "WEBSITE" else "ANDROID"
         val payload = JSONObject()
             .put("userId", userId)
             .put("title", title)
             .put("description", description)
-            .put("platform", platform.name)
-        return parseProject(JSONObject(postJson("/api/projects", payload)))
+            .put("platform", apiPlatform)
+        val raw = executeJsonPayload("POST", "/api/projects", payload)
+        return parseProject(parseJsonObject(raw, "/api/projects"))
     }
 
     fun fetchMessages(projectId: String): List<ChatMessage> {
-        val arr = JSONArray(getJson("/api/projects/$projectId/messages"))
+        val path = "/api/projects/$projectId/messages"
+        val raw = executeJsonPayload("GET", path)
+        val arr = parseJsonArray(raw, path)
         return buildList {
             for (i in 0 until arr.length()) {
                 add(parseMessage(arr.getJSONObject(i)))
@@ -131,16 +373,20 @@ class MotaweriApiClient(initialBaseUrl: String) {
     }
 
     fun sendMessage(projectId: String, sender: String, text: String, userId: String): ChatMessage {
+        currentUserId = userId
         val payload = JSONObject()
             .put("sender", sender)
             .put("text", text)
             .put("userId", userId)
-        return parseMessage(JSONObject(postJson("/api/projects/$projectId/messages", payload)))
+        val path = "/api/projects/$projectId/messages"
+        val raw = executeJsonPayload("POST", path, payload)
+        return parseMessage(parseJsonObject(raw, path))
     }
 
     fun startConsultation(projectId: String): String {
         val payload = JSONObject().put("projectId", projectId)
-        val res = JSONObject(postJson("/api/agent/start-consultation", payload))
+        val raw = executeJsonPayload("POST", "/api/agent/start-consultation", payload)
+        val res = parseJsonObject(raw, "/api/agent/start-consultation")
         return res.optString("jobId")
     }
 
@@ -150,28 +396,38 @@ class MotaweriApiClient(initialBaseUrl: String) {
         val payload = JSONObject()
             .put("jobId", jobId)
             .put("answers", ansObj)
-        postJson("/api/agent/submit-consultation", payload)
+        val raw = executeJsonPayload("POST", "/api/agent/submit-consultation", payload)
+        parseJsonObject(raw, "/api/agent/submit-consultation")
     }
 
     fun approveSpecAndBuild(jobId: String) {
         val payload = JSONObject().put("jobId", jobId)
-        postJson("/api/agent/approve-spec-and-build", payload)
+        val raw = executeJsonPayload("POST", "/api/agent/approve-spec-and-build", payload)
+        parseJsonObject(raw, "/api/agent/approve-spec-and-build")
     }
 
     fun fetchJob(jobId: String): ProjectJob {
-        return parseJob(JSONObject(getJson("/api/agent/jobs/$jobId")))
+        val path = "/api/agent/jobs/$jobId"
+        val raw = executeJsonPayload("GET", path)
+        return parseJob(parseJsonObject(raw, path))
     }
 
     fun togglePauseJob(jobId: String): ProjectJob {
-        return parseJob(JSONObject(postJson("/api/agent/jobs/$jobId/toggle-pause", JSONObject())))
+        val path = "/api/agent/jobs/$jobId/toggle-pause"
+        val raw = executeJsonPayload("POST", path, JSONObject())
+        return parseJob(parseJsonObject(raw, path))
     }
 
     fun requestAab(jobId: String) {
-        postJson("/api/agent/jobs/$jobId/request-aab", JSONObject())
+        val path = "/api/agent/jobs/$jobId/request-aab"
+        val raw = executeJsonPayload("POST", path, JSONObject())
+        parseJsonObject(raw, path)
     }
 
     fun approveQuote(projectId: String): Project {
-        return parseProject(JSONObject(postJson("/api/projects/$projectId/approve-quote", JSONObject())))
+        val path = "/api/projects/$projectId/approve-quote"
+        val raw = executeJsonPayload("POST", path, JSONObject())
+        return parseProject(parseJsonObject(raw, path))
     }
 
     private fun parseProject(p: JSONObject): Project {
@@ -183,11 +439,12 @@ class MotaweriApiClient(initialBaseUrl: String) {
                 featuresSummary = it.optString("featuresSummary", "")
             )
         }
+        val rawPlatform = p.optString("platform").uppercase()
         return Project(
             id = p.getString("id"),
             title = p.getString("title"),
             description = p.optString("description", ""),
-            platform = if (p.optString("platform") == "WEB") PlatformType.WEB else PlatformType.ANDROID,
+            platform = if (rawPlatform == "WEB" || rawPlatform == "WEBSITE") PlatformType.WEB else PlatformType.ANDROID,
             ownerId = p.optString("ownerId", ""),
             assignedToRole = parseRole(p.optString("assignedToRole")),
             currentJobId = p.optString("currentJobId", "").takeIf { it.isNotBlank() && it != "null" },
@@ -310,15 +567,18 @@ class MotaweriApiClient(initialBaseUrl: String) {
         val features = buildList {
             if (featArr != null) {
                 for (i in 0 until featArr.length()) {
-                    val f = featArr.getJSONObject(i)
-                    add(PrdFeature(f.optString("name", ""), f.optString("description", "")))
+                    val f = featArr.opt(i)
+                    when (f) {
+                        is JSONObject -> add(PrdFeature(f.optString("name", ""), f.optString("description", "")))
+                        is String -> add(PrdFeature(f, ""))
+                    }
                 }
             }
         }
         return PrdSpec(
             appName = s.optString("appName", ""),
             summary = s.optString("summary", ""),
-            architectureNotes = s.optString("architectureNotes", ""),
+            architectureNotes = s.optString("architectureNotes", s.optString("architecture", "")),
             features = features,
             screensCount = s.optInt("screensCount", features.size)
         )
@@ -331,7 +591,10 @@ class MotaweriApiClient(initialBaseUrl: String) {
     }
 
     private fun parseJobStatus(raw: String): JobStatus = try {
-        JobStatus.valueOf(raw)
+        when (raw) {
+            "BUILDING_APK", "BUILDING_AAB", "DEPLOYING_PREVIEW" -> JobStatus.BUILDING
+            else -> JobStatus.valueOf(raw)
+        }
     } catch (_: Exception) {
         JobStatus.CONSULTATION
     }

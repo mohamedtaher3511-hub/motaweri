@@ -81,11 +81,18 @@ export default function App() {
     fetchInitial();
   }, []);
 
+  const authHeaders = (userId?: string, extra: Record<string, string> = {}) => {
+    const id = userId || currentUser?.id;
+    return id ? { ...extra, 'X-Motaweri-User-Id': id } : extra;
+  };
+
   // 2. Fetch Projects whenever currentUser changes
   const fetchProjects = async () => {
     if (!currentUser) return;
     try {
-      const res = await fetch(`/api/projects?userId=${currentUser.id}&role=${currentUser.role}`);
+      const res = await fetch(`/api/projects?userId=${encodeURIComponent(currentUser.id)}`, {
+        headers: authHeaders(currentUser.id),
+      });
       if (res.ok) {
         const projs = await parseJsonIfValid<Project[]>(res);
         if (!projs) return;
@@ -111,12 +118,14 @@ export default function App() {
 
   // 3. Fetch Messages for selected project
   const fetchMessages = async () => {
-    if (!selectedProject) {
+    if (!selectedProject || !currentUser) {
       setMessages([]);
       return;
     }
     try {
-      const res = await fetch(`/api/projects/${selectedProject.id}/messages`);
+      const res = await fetch(`/api/projects/${selectedProject.id}/messages`, {
+        headers: authHeaders(currentUser.id),
+      });
       if (res.ok) {
         const list = await parseJsonIfValid<ChatMessage[]>(res);
         if (list) {
@@ -132,7 +141,7 @@ export default function App() {
     fetchMessages();
     const interval = setInterval(fetchMessages, 3000);
     return () => clearInterval(interval);
-  }, [selectedProject?.id]);
+  }, [selectedProject?.id, currentUser?.id]);
 
   // Handler: Send Message
   const handleSendMessage = async (text: string) => {
@@ -140,7 +149,7 @@ export default function App() {
     try {
       const res = await fetch(`/api/projects/${selectedProject.id}/messages`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(currentUser.id, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           sender: currentUser.role === 'OWNER' ? 'OWNER' : 'USER',
           text,
@@ -157,10 +166,11 @@ export default function App() {
 
   // Handler: Start Consultation
   const handleStartConsultation = async (projectId: string) => {
+    if (!currentUser) return;
     try {
       const res = await fetch('/api/agent/start-consultation', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(currentUser.id, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({ projectId }),
       });
       if (res.ok) {
@@ -174,10 +184,11 @@ export default function App() {
 
   // Handler: Submit Consultation
   const handleSubmitConsultation = async (jobId: string, answers: Record<string, string>) => {
+    if (!currentUser) return;
     try {
       const res = await fetch('/api/agent/submit-consultation', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(currentUser.id, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({ jobId, answers }),
       });
       if (res.ok) {
@@ -191,10 +202,11 @@ export default function App() {
 
   // Handler: Approve Spec and Build
   const handleApproveSpecAndBuild = async (jobId: string) => {
+    if (!currentUser) return;
     try {
       const res = await fetch('/api/agent/approve-spec-and-build', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(currentUser.id, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({ jobId }),
       });
       if (res.ok) {
@@ -208,9 +220,11 @@ export default function App() {
 
   // Handler: Request AAB
   const handleRequestAab = async (jobId: string) => {
+    if (!currentUser) return;
     try {
       const res = await fetch(`/api/agent/jobs/${jobId}/request-aab`, {
         method: 'POST',
+        headers: authHeaders(currentUser.id),
       });
       if (res.ok) {
         await fetchProjects();
@@ -223,9 +237,11 @@ export default function App() {
 
   // Handler: Toggle Pause Job (Owner)
   const handleTogglePauseJob = async (jobId: string) => {
+    if (!currentUser) return;
     try {
       const res = await fetch(`/api/agent/jobs/${jobId}/toggle-pause`, {
         method: 'POST',
+        headers: authHeaders(currentUser.id),
       });
       if (res.ok) {
         await fetchProjects();
@@ -238,9 +254,11 @@ export default function App() {
 
   // Handler: Approve Quote
   const handleApproveQuote = async (projectId: string) => {
+    if (!currentUser) return;
     try {
       const res = await fetch(`/api/projects/${projectId}/approve-quote`, {
         method: 'POST',
+        headers: authHeaders(currentUser.id),
       });
       if (res.ok) {
         await fetchProjects();
@@ -256,7 +274,7 @@ export default function App() {
     if (!currentUser) return;
     const res = await fetch('/api/projects', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(currentUser.id, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         ...data,
         userId: currentUser.id,

@@ -144,7 +144,6 @@ fun AuthScreen(
                     )
                     OutlinedButton(onClick = {
                         onUpdateServerUrl(serverInput)
-                        onRetryConnect()
                     }) {
                         Icon(Icons.Filled.Refresh, contentDescription = null, tint = Amber400)
                         Spacer(modifier = Modifier.width(6.dp))

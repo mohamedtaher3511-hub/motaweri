@@ -8,7 +8,32 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 import { store } from './src/server/store.ts';
 import { BanjarAgent } from './src/server/agent.ts';
 import { BuildEngine } from './src/server/buildEngine.ts';
-import { Project, ProjectJob, ChatMessage, UserRole, PlatformType } from './src/server/types.ts';
+import { Project, ProjectJob, ChatMessage, UserAccount, PlatformType } from './src/server/types.ts';
+
+function extractRequestedUserId(req: express.Request): string {
+  const headerUserId = req.header('x-motaweri-user-id');
+  const queryUserId = typeof req.query.userId === 'string' ? req.query.userId : '';
+  const bodyUserId = req.body && typeof req.body.userId === 'string' ? req.body.userId : '';
+  return (headerUserId || queryUserId || bodyUserId || '').trim();
+}
+
+function resolveAuthorizedUser(req: express.Request, res: express.Response): UserAccount | null {
+  const userId = extractRequestedUserId(req);
+  if (!userId) {
+    res.status(401).json({ error: 'Unauthorized: valid user authentication is required' });
+    return null;
+  }
+  const user = store.getUser(userId);
+  if (!user) {
+    res.status(401).json({ error: 'Unauthorized: unknown or expired user session' });
+    return null;
+  }
+  return user;
+}
+
+function canAccessProject(user: UserAccount, project: Project): boolean {
+  return user.role === 'OWNER' || project.ownerId === user.id;
+}
 
 dotenv.config();
 
@@ -55,25 +80,25 @@ async function startServer() {
 
   // 4. Projects Management
   app.get('/api/projects', (req, res) => {
-    const userId = req.query.userId as string;
-    const role = req.query.role as UserRole;
+    const user = resolveAuthorizedUser(req, res);
+    if (!user) return;
 
     const allProjects = Array.from(store.projects.values());
-    if (role === 'OWNER') {
+    if (user.role === 'OWNER') {
       // Owner sees all projects across the platform
       return res.json(allProjects);
     }
-    // Clients only see their own projects
-    const userProjects = allProjects.filter(p => p.ownerId === userId);
+    // Clients only see their own projects (never trust client-supplied role)
+    const userProjects = allProjects.filter(p => p.ownerId === user.id);
     res.json(userProjects);
   });
 
   app.post('/api/projects', (req, res) => {
-    const { title, description, platform, userId } = req.body;
-    const user = store.getUser(userId);
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' });
-    }
+    const user = resolveAuthorizedUser(req, res);
+    if (!user) return;
+
+    const { title, description, platform } = req.body;
+    const userId = user.id;
 
     // Check free trial rules for regular clients
     if (user.role === 'REGULAR_CLIENT') {
@@ -130,19 +155,38 @@ async function startServer() {
 
   // 5. Chat History & Messaging
   app.get('/api/projects/:projectId/messages', (req, res) => {
+    const user = resolveAuthorizedUser(req, res);
+    if (!user) return;
+    const project = store.getProject(req.params.projectId);
+    if (!project) {
+      return res.status(404).json({ error: 'Project not found' });
+    }
+    if (!canAccessProject(user, project)) {
+      return res.status(403).json({ error: 'Forbidden: access denied for this project' });
+    }
     const list = store.messages.get(req.params.projectId) || [];
     res.json(list);
   });
 
   app.post('/api/projects/:projectId/messages', (req, res) => {
+    const user = resolveAuthorizedUser(req, res);
+    if (!user) return;
     const { projectId } = req.params;
-    const { sender, text, userId } = req.body;
+    const project = store.getProject(projectId);
+    if (!project) {
+      return res.status(404).json({ error: 'Project not found' });
+    }
+    if (!canAccessProject(user, project)) {
+      return res.status(403).json({ error: 'Forbidden: access denied for this project' });
+    }
+    const { text } = req.body;
+    const sender = user.role === 'OWNER' ? 'OWNER' : 'USER';
 
     const list = store.messages.get(projectId) || [];
     const newMsg: ChatMessage = {
       id: 'msg_' + Date.now(),
       projectId,
-      sender: sender || 'USER',
+      sender,
       text,
       timestamp: new Date().toISOString(),
     };
@@ -154,10 +198,15 @@ async function startServer() {
 
   // 6. Banjar Consultation Stage (Start questions)
   app.post('/api/agent/start-consultation', async (req, res) => {
+    const user = resolveAuthorizedUser(req, res);
+    if (!user) return;
     const { projectId, idea, platform } = req.body;
     const project = store.getProject(projectId);
     if (!project) {
       return res.status(404).json({ error: 'Project not found' });
+    }
+    if (!canAccessProject(user, project)) {
+      return res.status(403).json({ error: 'Forbidden: access denied for this project' });
     }
 
     try {
@@ -220,6 +269,8 @@ async function startServer() {
 
   // 7. Banjar Submit Consultation & Generate PRD Spec
   app.post('/api/agent/submit-consultation', async (req, res) => {
+    const user = resolveAuthorizedUser(req, res);
+    if (!user) return;
     const { jobId, answers } = req.body;
     const job = store.getJob(jobId);
     if (!job) {
@@ -229,6 +280,9 @@ async function startServer() {
     const project = store.getProject(job.projectId);
     if (!project) {
       return res.status(404).json({ error: 'Project not found' });
+    }
+    if (!canAccessProject(user, project)) {
+      return res.status(403).json({ error: 'Forbidden: access denied for this project' });
     }
 
     job.consultation.completed = true;
@@ -267,10 +321,16 @@ async function startServer() {
 
   // 8. Approve PRD & Trigger Autonomous Build
   app.post('/api/agent/approve-spec-and-build', (req, res) => {
+    const user = resolveAuthorizedUser(req, res);
+    if (!user) return;
     const { jobId } = req.body;
     const job = store.getJob(jobId);
     if (!job) {
       return res.status(404).json({ error: 'Job not found' });
+    }
+    const project = store.getProject(job.projectId);
+    if (!project || !canAccessProject(user, project)) {
+      return res.status(403).json({ error: 'Forbidden: access denied for this project' });
     }
 
     job.status = 'SPEC_APPROVED';
@@ -301,15 +361,26 @@ async function startServer() {
 
   // 9. Job Status & Checkpoints Polling
   app.get('/api/agent/jobs/:jobId', (req, res) => {
+    const user = resolveAuthorizedUser(req, res);
+    if (!user) return;
     const job = store.getJob(req.params.jobId);
     if (!job) {
       return res.status(404).json({ error: 'Job not found' });
+    }
+    const project = store.getProject(job.projectId);
+    if (!project || !canAccessProject(user, project)) {
+      return res.status(403).json({ error: 'Forbidden: access denied for this project' });
     }
     res.json(job);
   });
 
   // 10. Pause / Resume Job (Owner control)
   app.post('/api/agent/jobs/:jobId/toggle-pause', (req, res) => {
+    const user = resolveAuthorizedUser(req, res);
+    if (!user) return;
+    if (user.role !== 'OWNER') {
+      return res.status(403).json({ error: 'Forbidden: only the platform owner can pause or resume jobs' });
+    }
     const job = store.getJob(req.params.jobId);
     if (!job) {
       return res.status(404).json({ error: 'Job not found' });
@@ -335,9 +406,15 @@ async function startServer() {
 
   // 11. Request AAB Build (for Android)
   app.post('/api/agent/jobs/:jobId/request-aab', (req, res) => {
+    const user = resolveAuthorizedUser(req, res);
+    if (!user) return;
     const job = store.getJob(req.params.jobId);
     if (!job || !job.spec) {
       return res.status(404).json({ error: 'Job or spec not found' });
+    }
+    const project = store.getProject(job.projectId);
+    if (!project || !canAccessProject(user, project)) {
+      return res.status(403).json({ error: 'Forbidden: access denied for this project' });
     }
 
     const aabReport = BuildEngine.runVerification(job.spec.appName, 'ANDROID', true);
@@ -374,9 +451,14 @@ async function startServer() {
 
   // 12. Approve Quote (For VIP Clients)
   app.post('/api/projects/:projectId/approve-quote', (req, res) => {
+    const user = resolveAuthorizedUser(req, res);
+    if (!user) return;
     const project = store.getProject(req.params.projectId);
     if (!project || !project.quote) {
       return res.status(404).json({ error: 'Project or quote not found' });
+    }
+    if (!canAccessProject(user, project)) {
+      return res.status(403).json({ error: 'Forbidden: access denied for this project' });
     }
 
     project.quote.approved = true;
@@ -393,9 +475,13 @@ async function startServer() {
     res.json(project);
   });
 
-  // Ensure unmatched /api/* routes always return JSON instead of SPA HTML
+  // Ensure unmatched /api/* and /downloads/* routes always return JSON instead of SPA HTML
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API route not found' });
+  });
+
+  app.use('/downloads', (_req, res) => {
+    res.status(404).json({ error: 'Build artifact not generated yet; build via GitHub Actions' });
   });
 
   // -------------------------------------------------------------
