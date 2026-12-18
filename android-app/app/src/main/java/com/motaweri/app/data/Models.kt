@@ -33,6 +33,7 @@ data class UserAccount(
     val name: String,
     val email: String,
     val role: UserRole,
+    val requiresPasscode: Boolean = false,
     val freeTrialUsed: FreeTrialUsage = FreeTrialUsage()
 )
 

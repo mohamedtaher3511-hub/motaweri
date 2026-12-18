@@ -85,11 +85,12 @@ fun MotaweriRoot(vm: MotaweriViewModel = viewModel()) {
         if (currentUser == null) {
             AuthScreen(
                 state = state,
-                onSignIn = {
-                    vm.signIn(it)
+                onSignIn = { user, passcode ->
+                    vm.signIn(user, passcode)
                     activeTab = AppTab.PROJECTS
                     inProjectDetail = false
                 },
+                onDismissPasscode = vm::dismissPasscodePrompt,
                 onUpdateServerUrl = vm::updateServerUrl,
                 onToggleLanguage = vm::toggleLanguage,
                 onRetryConnect = vm::connectAndLoadUsers

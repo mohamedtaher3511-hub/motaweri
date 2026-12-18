@@ -7,6 +7,11 @@ on:
       - 'android-app/**'
       - '.github/workflows/build-android.yml'
   workflow_dispatch:
+    inputs:
+      backend_url:
+        description: 'Public HTTPS Backend URL for MOTAWERI APK (optional; defaults to vars.MOTAWERI_BACKEND_URL)'
+        required: false
+        default: ''
 
 jobs:
   build-android-debug:
@@ -53,7 +58,14 @@ jobs:
         run: ./gradlew --no-daemon lintDebug
 
       - name: 9. Assemble debug APK (assembleDebug)
-        run: ./gradlew --no-daemon assembleDebug
+        env:
+          MOTAWERI_BACKEND_URL: ${{ github.event.inputs.backend_url || vars.MOTAWERI_BACKEND_URL }}
+        run: |
+          if [ -n "$MOTAWERI_BACKEND_URL" ]; then
+            ./gradlew --no-daemon -PMOTAWERI_BACKEND_URL="$MOTAWERI_BACKEND_URL" assembleDebug
+          else
+            ./gradlew --no-daemon assembleDebug
+          fi
 
       - name: 10. Prepare MOTAWERI-debug.apk artifact
         run: |

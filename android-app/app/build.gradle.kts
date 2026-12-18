@@ -15,6 +15,17 @@ android {
         versionCode = 1
         versionName = "1.0.0"
 
+        val configuredBackendUrl = (project.findProperty("MOTAWERI_BACKEND_URL") as String?)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: System.getenv("MOTAWERI_BACKEND_URL")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "https://ais-dev-obtzzlv5cfaful5yfo4pc5-11245144438.europe-west2.run.app"
+        buildConfigField(
+            "String",
+            "DEFAULT_BACKEND_URL",
+            "\"${configuredBackendUrl.replace("\"", "\\\"")}\""
+        )
+
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true

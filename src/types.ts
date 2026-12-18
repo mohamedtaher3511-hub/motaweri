@@ -3,14 +3,15 @@ export type UserRole = 'OWNER' | 'REGULAR_CLIENT' | 'VIP_CLIENT';
 export interface UserAccount {
   id: string;
   name: string;
-  email: string;
+  email?: string;
   role: UserRole;
   avatar?: string;
+  requiresPasscode?: boolean;
   freeTrialUsed: {
     androidApp: boolean;
     website: boolean;
   };
-  createdAt: string;
+  createdAt?: string;
 }
 
 export type PlatformType = 'ANDROID' | 'WEBSITE';

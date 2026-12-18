@@ -27,6 +27,7 @@ import {
 interface ChatRoomProps {
   project: Project;
   currentUser: UserAccount;
+  authToken: string | null;
   messages: ChatMessage[];
   onSendMessage: (text: string) => Promise<void>;
   onStartConsultation: (projectId: string) => Promise<void>;
@@ -42,6 +43,7 @@ interface ChatRoomProps {
 export const ChatRoom: React.FC<ChatRoomProps> = ({
   project,
   currentUser,
+  authToken,
   messages,
   onSendMessage,
   onStartConsultation,
@@ -66,10 +68,10 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     let interval: any = null;
 
     const fetchJob = async () => {
-      if (!project.currentJobId) return;
+      if (!project.currentJobId || !authToken) return;
       try {
         const res = await fetch(`/api/agent/jobs/${project.currentJobId}`, {
-          headers: { 'X-Motaweri-User-Id': currentUser.id },
+          headers: { Authorization: `Bearer ${authToken}` },
         });
         const contentType = res.headers.get('content-type') || '';
         if (res.ok && contentType.includes('application/json')) {
@@ -84,7 +86,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     fetchJob();
     interval = setInterval(fetchJob, 2000);
     return () => clearInterval(interval);
-  }, [project.currentJobId, currentUser.id]);
+  }, [project.currentJobId, currentUser.id, authToken]);
 
   // Scroll to bottom on messages update
   useEffect(() => {

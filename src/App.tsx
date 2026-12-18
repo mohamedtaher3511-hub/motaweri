@@ -25,6 +25,10 @@ import {
 export default function App() {
   const [users, setUsers] = useState<UserAccount[]>([]);
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [pendingOwnerUser, setPendingOwnerUser] = useState<UserAccount | null>(null);
+  const [ownerPasscode, setOwnerPasscode] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [selectedProject, setSelectedProject] = useState<Project | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -47,30 +51,58 @@ export default function App() {
     return (await res.json()) as T;
   };
 
-  // 1. Initial Load: Users and Quotas
+  const loginAsUser = async (user: UserAccount, passcode?: string): Promise<boolean> => {
+    setAuthError(null);
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: user.id, passcode }),
+    });
+    const data = await parseJsonIfValid<{
+      token?: string;
+      user?: UserAccount;
+      error?: string;
+      requiresPasscode?: boolean;
+    }>(res);
+    if (!res.ok || !data?.token || !data?.user) {
+      if (data?.requiresPasscode) {
+        setPendingOwnerUser(user);
+        setAuthError(passcode ? 'رمز وصول المالك غير صحيح.' : null);
+      } else {
+        setAuthError(data?.error || 'فشل تسجيل الدخول');
+      }
+      return false;
+    }
+    setPendingOwnerUser(null);
+    setOwnerPasscode('');
+    setAuthToken(data.token);
+    setCurrentUser(data.user);
+    setOwnerTab('CHAT');
+
+    const quotasRes = await fetch('/api/quotas', {
+      headers: { Authorization: `Bearer ${data.token}` },
+    });
+    if (quotasRes.ok) {
+      const qData = await parseJsonIfValid<PlatformQuotas>(quotasRes);
+      if (qData) setQuotas(qData);
+    }
+    return true;
+  };
+
+  // 1. Initial Load: Workspace directory & session sign-in
   useEffect(() => {
     const fetchInitial = async () => {
       try {
-        const [usersRes, quotasRes] = await Promise.all([
-          fetch('/api/users'),
-          fetch('/api/quotas'),
-        ]);
-
+        const usersRes = await fetch('/api/users');
         if (usersRes.ok) {
           const usersData = await parseJsonIfValid<UserAccount[]>(usersRes);
-          if (usersData) {
+          if (usersData && usersData.length > 0) {
             setUsers(usersData);
-            if (usersData.length > 0) {
-              // Default to VIP client or Owner
-              setCurrentUser(usersData[2] || usersData[0]);
-            }
-          }
-        }
-
-        if (quotasRes.ok) {
-          const qData = await parseJsonIfValid<PlatformQuotas>(quotasRes);
-          if (qData) {
-            setQuotas(qData);
+            const defaultUser =
+              usersData.find((u) => !u.requiresPasscode && u.role === 'VIP_CLIENT') ||
+              usersData.find((u) => !u.requiresPasscode) ||
+              usersData[0];
+            await loginAsUser(defaultUser);
           }
         }
       } catch (err) {
@@ -81,24 +113,23 @@ export default function App() {
     fetchInitial();
   }, []);
 
-  const authHeaders = (userId?: string, extra: Record<string, string> = {}) => {
-    const id = userId || currentUser?.id;
-    return id ? { ...extra, 'X-Motaweri-User-Id': id } : extra;
+  const authHeaders = (tokenOverride?: string | null, extra: Record<string, string> = {}) => {
+    const token = tokenOverride ?? authToken;
+    return token ? { ...extra, Authorization: `Bearer ${token}` } : extra;
   };
 
-  // 2. Fetch Projects whenever currentUser changes
+  // 2. Fetch Projects whenever currentUser / authToken changes
   const fetchProjects = async () => {
-    if (!currentUser) return;
+    if (!currentUser || !authToken) return;
     try {
-      const res = await fetch(`/api/projects?userId=${encodeURIComponent(currentUser.id)}`, {
-        headers: authHeaders(currentUser.id),
+      const res = await fetch('/api/projects', {
+        headers: authHeaders(authToken),
       });
       if (res.ok) {
         const projs = await parseJsonIfValid<Project[]>(res);
         if (!projs) return;
         setProjects(projs);
         if (projs.length > 0) {
-          // If current selected project is still in list, keep it, else select first
           setSelectedProject((prev) => {
             const found = projs.find((p) => p.id === prev?.id);
             return found || projs[0];
@@ -114,17 +145,17 @@ export default function App() {
 
   useEffect(() => {
     fetchProjects();
-  }, [currentUser]);
+  }, [currentUser?.id, authToken]);
 
   // 3. Fetch Messages for selected project
   const fetchMessages = async () => {
-    if (!selectedProject || !currentUser) {
+    if (!selectedProject || !currentUser || !authToken) {
       setMessages([]);
       return;
     }
     try {
       const res = await fetch(`/api/projects/${selectedProject.id}/messages`, {
-        headers: authHeaders(currentUser.id),
+        headers: authHeaders(authToken),
       });
       if (res.ok) {
         const list = await parseJsonIfValid<ChatMessage[]>(res);
@@ -141,20 +172,16 @@ export default function App() {
     fetchMessages();
     const interval = setInterval(fetchMessages, 3000);
     return () => clearInterval(interval);
-  }, [selectedProject?.id, currentUser?.id]);
+  }, [selectedProject?.id, currentUser?.id, authToken]);
 
   // Handler: Send Message
   const handleSendMessage = async (text: string) => {
-    if (!selectedProject || !currentUser) return;
+    if (!selectedProject || !currentUser || !authToken) return;
     try {
       const res = await fetch(`/api/projects/${selectedProject.id}/messages`, {
         method: 'POST',
-        headers: authHeaders(currentUser.id, { 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          sender: currentUser.role === 'OWNER' ? 'OWNER' : 'USER',
-          text,
-          userId: currentUser.id,
-        }),
+        headers: authHeaders(authToken, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ text }),
       });
       if (res.ok) {
         fetchMessages();
@@ -166,11 +193,11 @@ export default function App() {
 
   // Handler: Start Consultation
   const handleStartConsultation = async (projectId: string) => {
-    if (!currentUser) return;
+    if (!authToken) return;
     try {
       const res = await fetch('/api/agent/start-consultation', {
         method: 'POST',
-        headers: authHeaders(currentUser.id, { 'Content-Type': 'application/json' }),
+        headers: authHeaders(authToken, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({ projectId }),
       });
       if (res.ok) {
@@ -184,11 +211,11 @@ export default function App() {
 
   // Handler: Submit Consultation
   const handleSubmitConsultation = async (jobId: string, answers: Record<string, string>) => {
-    if (!currentUser) return;
+    if (!authToken) return;
     try {
       const res = await fetch('/api/agent/submit-consultation', {
         method: 'POST',
-        headers: authHeaders(currentUser.id, { 'Content-Type': 'application/json' }),
+        headers: authHeaders(authToken, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({ jobId, answers }),
       });
       if (res.ok) {
@@ -202,11 +229,11 @@ export default function App() {
 
   // Handler: Approve Spec and Build
   const handleApproveSpecAndBuild = async (jobId: string) => {
-    if (!currentUser) return;
+    if (!authToken) return;
     try {
       const res = await fetch('/api/agent/approve-spec-and-build', {
         method: 'POST',
-        headers: authHeaders(currentUser.id, { 'Content-Type': 'application/json' }),
+        headers: authHeaders(authToken, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({ jobId }),
       });
       if (res.ok) {
@@ -220,11 +247,11 @@ export default function App() {
 
   // Handler: Request AAB
   const handleRequestAab = async (jobId: string) => {
-    if (!currentUser) return;
+    if (!authToken) return;
     try {
       const res = await fetch(`/api/agent/jobs/${jobId}/request-aab`, {
         method: 'POST',
-        headers: authHeaders(currentUser.id),
+        headers: authHeaders(authToken),
       });
       if (res.ok) {
         await fetchProjects();
@@ -237,11 +264,11 @@ export default function App() {
 
   // Handler: Toggle Pause Job (Owner)
   const handleTogglePauseJob = async (jobId: string) => {
-    if (!currentUser) return;
+    if (!authToken) return;
     try {
       const res = await fetch(`/api/agent/jobs/${jobId}/toggle-pause`, {
         method: 'POST',
-        headers: authHeaders(currentUser.id),
+        headers: authHeaders(authToken),
       });
       if (res.ok) {
         await fetchProjects();
@@ -254,11 +281,11 @@ export default function App() {
 
   // Handler: Approve Quote
   const handleApproveQuote = async (projectId: string) => {
-    if (!currentUser) return;
+    if (!authToken) return;
     try {
       const res = await fetch(`/api/projects/${projectId}/approve-quote`, {
         method: 'POST',
-        headers: authHeaders(currentUser.id),
+        headers: authHeaders(authToken),
       });
       if (res.ok) {
         await fetchProjects();
@@ -271,14 +298,11 @@ export default function App() {
 
   // Handler: Create Project
   const handleCreateProject = async (data: { title: string; description: string; platform: any }) => {
-    if (!currentUser) return;
+    if (!currentUser || !authToken) return;
     const res = await fetch('/api/projects', {
       method: 'POST',
-      headers: authHeaders(currentUser.id, { 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        ...data,
-        userId: currentUser.id,
-      }),
+      headers: authHeaders(authToken, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify(data),
     });
     if (!res.ok) {
       const err = await parseJsonIfValid<{ error?: string }>(res);
@@ -316,13 +340,44 @@ export default function App() {
         currentUser={currentUser}
         users={users}
         onSwitchUser={(user) => {
-          setCurrentUser(user);
-          setOwnerTab('CHAT');
+          void loginAsUser(user);
         }}
         onOpenNewProject={() => setIsNewProjectOpen(true)}
         quotas={quotas}
         onOpenQuotasModal={() => setIsQuotasOpen(true)}
       />
+
+      {pendingOwnerUser && (
+        <div className="bg-amber-950/70 border-b border-amber-500/40 px-4 py-3 text-xs flex flex-wrap items-center justify-center gap-3" dir="rtl">
+          <span className="text-amber-200 font-semibold">
+            أدخل رمز وصول المالك ({pendingOwnerUser.name}):
+          </span>
+          <input
+            type="password"
+            value={ownerPasscode}
+            onChange={(e) => setOwnerPasscode(e.target.value)}
+            placeholder="رمز الوصول..."
+            className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-slate-100"
+          />
+          <button
+            onClick={() => void loginAsUser(pendingOwnerUser, ownerPasscode)}
+            className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-3 py-1.5 rounded-lg cursor-pointer"
+          >
+            تأكيد الدخول
+          </button>
+          <button
+            onClick={() => {
+              setPendingOwnerUser(null);
+              setOwnerPasscode('');
+              setAuthError(null);
+            }}
+            className="text-slate-400 hover:text-slate-200 px-2 py-1 cursor-pointer"
+          >
+            إلغاء
+          </button>
+          {authError && <span className="text-red-400">{authError}</span>}
+        </div>
+      )}
 
       {/* Main Workspace */}
       <div className="flex-1 flex overflow-hidden">
@@ -484,6 +539,7 @@ export default function App() {
             <ChatRoom
               project={selectedProject}
               currentUser={currentUser}
+              authToken={authToken}
               messages={messages}
               onSendMessage={handleSendMessage}
               onStartConsultation={handleStartConsultation}

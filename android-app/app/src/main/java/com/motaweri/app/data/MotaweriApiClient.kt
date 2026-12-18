@@ -19,6 +19,7 @@ enum class ApiErrorType {
     HTML_RESPONSE,
     EMPTY_RESPONSE,
     INVALID_JSON,
+    PASSCODE_REQUIRED,
     HTTP_UNAUTHORIZED,
     HTTP_NOT_FOUND,
     HTTP_SERVER_ERROR,
@@ -28,9 +29,16 @@ enum class ApiErrorType {
 class ApiClientException(
     val errorType: ApiErrorType,
     val httpStatus: Int? = null,
+    val responseContentType: String? = null,
     override val message: String,
     val diagnosticSummary: String = ""
 ) : IOException(message)
+
+data class AuthSession(
+    val token: String,
+    val user: UserAccount,
+    val expiresInSeconds: Long = 0
+)
 
 class MotaweriApiClient(
     initialBaseUrl: String,
@@ -48,6 +56,9 @@ class MotaweriApiClient(
         }
 
     @Volatile
+    var authToken: String? = null
+
+    @Volatile
     var currentUserId: String? = null
 
     private val client = OkHttpClient.Builder()
@@ -57,6 +68,11 @@ class MotaweriApiClient(
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    fun clearSession() {
+        authToken = null
+        currentUserId = null
+    }
 
     private fun normalizeBaseUrl(raw: String): String {
         return raw.trim().trimEnd('/')
@@ -96,8 +112,8 @@ class MotaweriApiClient(
         val builder = Request.Builder()
             .url(url)
             .header("Accept", "application/json")
-        currentUserId?.takeIf { it.isNotBlank() }?.let { uid ->
-            builder.header("X-Motaweri-User-Id", uid)
+        authToken?.takeIf { it.isNotBlank() }?.let { token ->
+            builder.header("Authorization", "Bearer $token")
         }
         if (method == "POST") {
             val bodyStr = (payload ?: JSONObject()).toString()
@@ -150,22 +166,27 @@ class MotaweriApiClient(
                 logSink(diag)
                 throw ApiClientException(
                     errorType = ApiErrorType.AUTH_GATE_HTML,
-                    httpStatus = status,
+                    httpStatus = priorCode ?: status,
+                    responseContentType = contentType.ifBlank { "text/html" },
                     message = "Server returned AI Studio browser auth gate HTML instead of API JSON (HTTP ${priorCode ?: status}). Use a public backend URL without interactive browser cookie login.",
                     diagnosticSummary = diag
                 )
             }
 
             if (!res.isSuccessful) {
-                val apiError = if (!looksLikeHtml && isJsonContentTypeOrPrefix(contentType, trimmed)) {
-                    tryExtractJsonError(trimmed)
+                val jsonErrObj = if (!looksLikeHtml && isJsonContentTypeOrPrefix(contentType, trimmed)) {
+                    tryParseJsonObject(trimmed)
                 } else {
                     null
                 }
-                val errorType = when (status) {
-                    401, 403 -> ApiErrorType.HTTP_UNAUTHORIZED
-                    404 -> ApiErrorType.HTTP_NOT_FOUND
-                    in 500..599 -> ApiErrorType.HTTP_SERVER_ERROR
+                val requiresPasscode = jsonErrObj?.optBoolean("requiresPasscode", false) == true
+                val apiError = jsonErrObj?.optString("error")?.takeIf { it.isNotBlank() }
+
+                val errorType = when {
+                    requiresPasscode -> ApiErrorType.PASSCODE_REQUIRED
+                    status == 401 || status == 403 -> ApiErrorType.HTTP_UNAUTHORIZED
+                    status == 404 -> ApiErrorType.HTTP_NOT_FOUND
+                    status in 500..599 -> ApiErrorType.HTTP_SERVER_ERROR
                     else -> ApiErrorType.HTTP_ERROR
                 }
                 val msg = when {
@@ -179,6 +200,7 @@ class MotaweriApiClient(
                 throw ApiClientException(
                     errorType = errorType,
                     httpStatus = status,
+                    responseContentType = contentType.ifBlank { null },
                     message = msg,
                     diagnosticSummary = diag
                 )
@@ -190,6 +212,7 @@ class MotaweriApiClient(
                 throw ApiClientException(
                     errorType = ApiErrorType.EMPTY_RESPONSE,
                     httpStatus = status,
+                    responseContentType = contentType.ifBlank { null },
                     message = "Server returned an empty response body (HTTP $status)",
                     diagnosticSummary = diag
                 )
@@ -201,6 +224,7 @@ class MotaweriApiClient(
                 throw ApiClientException(
                     errorType = ApiErrorType.HTML_RESPONSE,
                     httpStatus = status,
+                    responseContentType = contentType.ifBlank { "text/html" },
                     message = "Server returned an HTML page instead of JSON (HTTP $status)",
                     diagnosticSummary = diag
                 )
@@ -212,6 +236,7 @@ class MotaweriApiClient(
                 throw ApiClientException(
                     errorType = ApiErrorType.INVALID_JSON,
                     httpStatus = status,
+                    responseContentType = contentType,
                     message = "Unexpected response Content-Type '$contentType' (expected application/json)",
                     diagnosticSummary = diag
                 )
@@ -230,10 +255,10 @@ class MotaweriApiClient(
         return trimmed.startsWith("{") || trimmed.startsWith("[")
     }
 
-    private fun tryExtractJsonError(trimmed: String): String? {
+    private fun tryParseJsonObject(trimmed: String): JSONObject? {
         if (!trimmed.startsWith("{")) return null
         return try {
-            JSONObject(trimmed).optString("error").takeIf { it.isNotBlank() }
+            JSONObject(trimmed)
         } catch (_: JSONException) {
             null
         }
@@ -286,8 +311,17 @@ class MotaweriApiClient(
     }
 
     fun checkHealth(): JSONObject {
-        val raw = executeJsonPayload("GET", "/api/health")
-        return parseJsonObject(raw, "/api/health")
+        return try {
+            val raw = executeJsonPayload("GET", "/api/health")
+            parseJsonObject(raw, "/api/health")
+        } catch (e: ApiClientException) {
+            if (e.errorType == ApiErrorType.HTTP_NOT_FOUND) {
+                val raw = executeJsonPayload("GET", "/health")
+                parseJsonObject(raw, "/health")
+            } else {
+                throw e
+            }
+        }
     }
 
     fun fetchUsers(): List<UserAccount> {
@@ -295,22 +329,36 @@ class MotaweriApiClient(
         val arr = parseJsonArray(raw, "/api/users")
         return buildList {
             for (i in 0 until arr.length()) {
-                val u = arr.getJSONObject(i)
-                val trial = u.optJSONObject("freeTrialUsed")
-                add(
-                    UserAccount(
-                        id = u.getString("id"),
-                        name = u.getString("name"),
-                        email = u.optString("email", ""),
-                        role = parseRole(u.optString("role")),
-                        freeTrialUsed = FreeTrialUsage(
-                            androidApp = trial?.optBoolean("androidApp", false) ?: false,
-                            website = trial?.optBoolean("website", false) ?: false
-                        )
-                    )
-                )
+                add(parseUser(arr.getJSONObject(i)))
             }
         }
+    }
+
+    fun login(userId: String, passcode: String? = null): AuthSession {
+        val payload = JSONObject().put("userId", userId)
+        if (!passcode.isNullOrBlank()) {
+            payload.put("passcode", passcode)
+        }
+        val raw = executeJsonPayload("POST", "/api/auth/login", payload)
+        val obj = parseJsonObject(raw, "/api/auth/login")
+        val token = obj.optString("token").takeIf { it.isNotBlank() }
+            ?: throw ApiClientException(
+                errorType = ApiErrorType.INVALID_JSON,
+                message = "Missing session token in login response"
+            )
+        val userObj = obj.optJSONObject("user")
+            ?: throw ApiClientException(
+                errorType = ApiErrorType.INVALID_JSON,
+                message = "Missing user object in login response"
+            )
+        val user = parseUser(userObj)
+        authToken = token
+        currentUserId = user.id
+        return AuthSession(
+            token = token,
+            user = user,
+            expiresInSeconds = obj.optLong("expiresInSeconds", 0L)
+        )
     }
 
     fun fetchQuotas(): PlatformQuotas {
@@ -333,9 +381,7 @@ class MotaweriApiClient(
     }
 
     fun fetchProjects(userId: String, role: UserRole): List<Project> {
-        currentUserId = userId
-        val path = "/api/projects?userId=$userId"
-        val raw = executeJsonPayload("GET", path)
+        val raw = executeJsonPayload("GET", "/api/projects")
         val arr = parseJsonArray(raw, "/api/projects")
         return buildList {
             for (i in 0 until arr.length()) {
@@ -350,10 +396,8 @@ class MotaweriApiClient(
         description: String,
         platform: PlatformType
     ): Project {
-        currentUserId = userId
         val apiPlatform = if (platform == PlatformType.WEB) "WEBSITE" else "ANDROID"
         val payload = JSONObject()
-            .put("userId", userId)
             .put("title", title)
             .put("description", description)
             .put("platform", apiPlatform)
@@ -373,11 +417,9 @@ class MotaweriApiClient(
     }
 
     fun sendMessage(projectId: String, sender: String, text: String, userId: String): ChatMessage {
-        currentUserId = userId
         val payload = JSONObject()
             .put("sender", sender)
             .put("text", text)
-            .put("userId", userId)
         val path = "/api/projects/$projectId/messages"
         val raw = executeJsonPayload("POST", path, payload)
         return parseMessage(parseJsonObject(raw, path))
@@ -428,6 +470,21 @@ class MotaweriApiClient(
         val path = "/api/projects/$projectId/approve-quote"
         val raw = executeJsonPayload("POST", path, JSONObject())
         return parseProject(parseJsonObject(raw, path))
+    }
+
+    private fun parseUser(u: JSONObject): UserAccount {
+        val trial = u.optJSONObject("freeTrialUsed")
+        return UserAccount(
+            id = u.getString("id"),
+            name = u.getString("name"),
+            email = u.optString("email", ""),
+            role = parseRole(u.optString("role")),
+            requiresPasscode = u.optBoolean("requiresPasscode", false),
+            freeTrialUsed = FreeTrialUsage(
+                androidApp = trial?.optBoolean("androidApp", false) ?: false,
+                website = trial?.optBoolean("website", false) ?: false
+            )
+        )
     }
 
     private fun parseProject(p: JSONObject): Project {

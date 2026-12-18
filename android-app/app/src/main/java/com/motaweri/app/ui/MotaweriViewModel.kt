@@ -13,6 +13,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.motaweri.app.BuildConfig
 import com.motaweri.app.MotaweriApp
 import com.motaweri.app.R
 import com.motaweri.app.data.ApiClientException
@@ -48,6 +49,7 @@ data class MainUiState(
     val connectionOk: Boolean = false,
     val availableUsers: List<UserAccount> = emptyList(),
     val currentUser: UserAccount? = null,
+    val pendingPasscodeUser: UserAccount? = null,
     val projects: List<Project> = emptyList(),
     val projectJobs: Map<String, ProjectJob> = emptyMap(),
     val selectedProjectId: String? = null,
@@ -61,7 +63,7 @@ data class MainUiState(
         get() = selectedProject?.currentJobId?.let { projectJobs[it] }
 
     companion object {
-        const val DEFAULT_SERVER_URL = "https://ais-dev-obtzzlv5cfaful5yfo4pc5-11245144438.europe-west2.run.app"
+        val DEFAULT_SERVER_URL: String = BuildConfig.DEFAULT_BACKEND_URL
     }
 }
 
@@ -94,39 +96,61 @@ class MotaweriViewModel(application: Application) : AndroidViewModel(application
         val cleaned = url.trim().trimEnd('/')
         prefs.edit().putString("server_url", cleaned).apply()
         api.baseUrl = cleaned
-        _uiState.update { it.copy(serverUrl = cleaned, errorMessage = null) }
+        api.clearSession()
+        _uiState.update {
+            it.copy(
+                serverUrl = cleaned,
+                errorMessage = null,
+                pendingPasscodeUser = null
+            )
+        }
         connectAndLoadUsers()
+    }
+
+    fun dismissPasscodePrompt() {
+        _uiState.update { it.copy(pendingPasscodeUser = null, errorMessage = null) }
     }
 
     private fun formatError(e: Exception): String {
         val ar = _uiState.value.isArabic
         return if (e is ApiClientException) {
+            val metaParts = buildList {
+                e.httpStatus?.let { add("HTTP $it") }
+                e.responseContentType?.substringBefore(';')?.trim()?.takeIf { it.isNotBlank() }?.let { add(it) }
+            }
+            val suffix = if (metaParts.isNotEmpty()) " (${metaParts.joinToString(" • ")})" else ""
             when (e.errorType) {
                 ApiErrorType.INVALID_URL ->
                     if (ar) "عنوان الخادم غير صالح. يجب أن يبدأ بـ https:// أو http://"
                     else "Invalid server URL. It must start with https:// or http://"
                 ApiErrorType.AUTH_GATE_HTML ->
-                    if (ar) "العنوان أعاد بوابة تسجيل دخول المتصفح (HTML Cookie Check) بدلاً من JSON. رابط التطوير المحمي لا يسمح باتصال تطبيق Android مباشرة؛ استخدم رابط خدمة منشورة أو خادماً متاحاً بدون بوابة المتصفح."
-                    else "Server returned browser cookie-check HTML instead of API JSON. Protected dev URL blocks mobile HTTP clients; use a public backend URL."
+                    if (ar) "أعاد العنوان صفحة تسجيل دخول المتصفح (HTML Cookie Check) بدلاً من JSON$suffix. رابط التطوير المحمي لا يسمح باتصال Android مباشرة؛ استخدم رابط خدمة Cloud Run العامة."
+                    else "Server returned browser login/cookie-check HTML instead of API JSON$suffix. Protected dev URL blocks mobile HTTP clients; use a public Cloud Run backend URL."
                 ApiErrorType.HTML_RESPONSE ->
-                    if (ar) "الخادم أعاد صفحة HTML بدلاً من JSON (${e.httpStatus ?: ""}). تحقق من رابط الخادم ومسار /api."
-                    else "Server returned HTML instead of JSON (${e.httpStatus ?: ""})."
+                    if (ar) "أعاد الخادم صفحة HTML بدلاً من JSON$suffix. تحقق من عنوان الخادم ومسار /api."
+                    else "Server returned HTML instead of JSON$suffix."
                 ApiErrorType.EMPTY_RESPONSE ->
-                    if (ar) "استجابة الخادم فارغة (${e.httpStatus ?: ""})."
-                    else "Server returned an empty response (${e.httpStatus ?: ""})."
+                    if (ar) "استجابة الخادم فارغة$suffix."
+                    else "Server returned an empty response$suffix."
+                ApiErrorType.INVALID_JSON ->
+                    if (ar) "استجابة غير صالحة وليست JSON$suffix."
+                    else "Invalid non-JSON response from server$suffix."
+                ApiErrorType.PASSCODE_REQUIRED ->
+                    if (ar) "يلزم إدخال رمز وصول المالك الصحيح للمتابعة$suffix."
+                    else "Owner access passcode is required or invalid$suffix."
                 ApiErrorType.HTTP_UNAUTHORIZED ->
-                    if (ar) "غير مصرح بالوصول (${e.httpStatus ?: 401}). يرجى إعادة تسجيل الدخول."
-                    else "Unauthorized (${e.httpStatus ?: 401}). Please sign in again."
+                    if (ar) "فشل المصادقة أو الصلاحيات$suffix. يرجى إعادة تسجيل الدخول."
+                    else "Authentication/authorization error$suffix. Please sign in again."
                 ApiErrorType.HTTP_NOT_FOUND ->
-                    if (ar) "المسار غير موجود على الخادم (HTTP 404). تحقق من نشر الخدمة."
-                    else "Endpoint not found on server (HTTP 404)."
+                    if (ar) "العنوان أو المسار غير موجود على الخادم$suffix. تأكد من العنوان الكامل للخدمة المنشورة."
+                    else "Endpoint or host not found on server$suffix. Verify the full deployed service URL."
                 ApiErrorType.HTTP_SERVER_ERROR ->
-                    if (ar) "خطأ داخلي في الخادم (HTTP ${e.httpStatus ?: 500})."
-                    else "Server error (HTTP ${e.httpStatus ?: 500})."
+                    if (ar) "خطأ داخلي في الخادم$suffix."
+                    else "Server error$suffix."
                 ApiErrorType.NETWORK_ERROR ->
-                    if (ar) "تعذر الاتصال بالخادم. تحقق من الشبكة أو عنوان الخادم."
+                    if (ar) "تعذر الاتصال بالخادم (خطأ شبكة). تحقق من الاتصال بالإنترنت أو عنوان الخادم."
                     else "Network connection error. Check internet or server URL."
-                else -> e.message
+                else -> "${e.message}$suffix"
             }
         } else {
             e.message ?: if (ar) "تعذر الاتصال بالخادم" else "Connection failed"
@@ -141,17 +165,27 @@ class MotaweriViewModel(application: Application) : AndroidViewModel(application
                     api.checkHealth()
                     api.fetchUsers()
                 }
-                val restoredUser = savedUserId?.let { id -> users.firstOrNull { it.id == id } }
-                api.currentUserId = restoredUser?.id
+                val candidateUser = savedUserId?.let { id -> users.firstOrNull { it.id == id } }
+                val restoredSession = if (candidateUser != null && !candidateUser.requiresPasscode) {
+                    withContext(Dispatchers.IO) {
+                        try {
+                            api.login(candidateUser.id)
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                } else {
+                    null
+                }
                 _uiState.update {
                     it.copy(
                         isLoading = false,
                         connectionOk = true,
                         availableUsers = users,
-                        currentUser = restoredUser ?: it.currentUser
+                        currentUser = restoredSession?.user
                     )
                 }
-                if (restoredUser != null) {
+                if (restoredSession != null) {
                     refreshWorkspace()
                     startPolling()
                 }
@@ -167,21 +201,50 @@ class MotaweriViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun signIn(user: UserAccount) {
-        prefs.edit().putString("logged_user_id", user.id).apply()
-        api.currentUserId = user.id
-        _uiState.update { it.copy(currentUser = user, selectedProjectId = null, messages = emptyList()) }
-        refreshWorkspace()
-        startPolling()
+    fun signIn(user: UserAccount, passcode: String? = null) {
+        if (user.requiresPasscode && passcode.isNullOrBlank()) {
+            _uiState.update { it.copy(pendingPasscodeUser = user, errorMessage = null) }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+            try {
+                val session = withContext(Dispatchers.IO) {
+                    api.login(user.id, passcode)
+                }
+                prefs.edit().putString("logged_user_id", session.user.id).apply()
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        currentUser = session.user,
+                        pendingPasscodeUser = null,
+                        selectedProjectId = null,
+                        messages = emptyList()
+                    )
+                }
+                refreshWorkspace()
+                startPolling()
+            } catch (e: Exception) {
+                val askPasscode = e is ApiClientException && e.errorType == ApiErrorType.PASSCODE_REQUIRED
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        pendingPasscodeUser = if (askPasscode) user else it.pendingPasscodeUser,
+                        errorMessage = formatError(e)
+                    )
+                }
+            }
+        }
     }
 
     fun signOut() {
         pollingJob?.cancel()
-        api.currentUserId = null
+        api.clearSession()
         prefs.edit().remove("logged_user_id").apply()
         _uiState.update {
             it.copy(
                 currentUser = null,
+                pendingPasscodeUser = null,
                 projects = emptyList(),
                 selectedProjectId = null,
                 messages = emptyList()
@@ -196,6 +259,7 @@ class MotaweriViewModel(application: Application) : AndroidViewModel(application
 
     fun refreshWorkspace() {
         val user = _uiState.value.currentUser ?: return
+        if (api.authToken.isNullOrBlank()) return
         viewModelScope.launch {
             try {
                 val (projects, quotas) = withContext(Dispatchers.IO) {
@@ -233,6 +297,9 @@ class MotaweriViewModel(application: Application) : AndroidViewModel(application
                     refreshSelectedProjectDetails()
                 }
             } catch (e: Exception) {
+                if (e is ApiClientException && e.errorType == ApiErrorType.HTTP_UNAUTHORIZED) {
+                    signOut()
+                }
                 _uiState.update { it.copy(errorMessage = formatError(e)) }
             }
         }
@@ -240,6 +307,7 @@ class MotaweriViewModel(application: Application) : AndroidViewModel(application
 
     fun refreshSelectedProjectDetails() {
         val proj = _uiState.value.selectedProject ?: return
+        if (api.authToken.isNullOrBlank()) return
         viewModelScope.launch {
             try {
                 val msgs = withContext(Dispatchers.IO) { api.fetchMessages(proj.id) }
@@ -388,7 +456,7 @@ class MotaweriViewModel(application: Application) : AndroidViewModel(application
         pollingJob = viewModelScope.launch {
             while (isActive) {
                 delay(3000)
-                if (_uiState.value.currentUser != null) {
+                if (_uiState.value.currentUser != null && !api.authToken.isNullOrBlank()) {
                     refreshWorkspace()
                 }
             }

@@ -1,0 +1,55 @@
+name: Deploy MOTAWERI Backend to Google Cloud Run
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: 'Google Cloud Run region'
+        required: true
+        default: 'europe-west2'
+      service_name:
+        description: 'Cloud Run service name'
+        required: true
+        default: 'motaweri-api'
+
+jobs:
+  deploy-cloudrun:
+    name: Build & Deploy MOTAWERI API to Cloud Run
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Deploy to Cloud Run
+        id: deploy
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: ${{ inputs.service_name }}
+          region: ${{ inputs.region }}
+          source: .
+          flags: '--allow-unauthenticated --port=8080'
+          env_vars: |
+            NODE_ENV=production
+          secrets: |
+            GEMINI_API_KEY=GEMINI_API_KEY:latest
+
+      - name: Verify live HTTPS endpoints (non-browser client)
+        run: |
+          URL="${{ steps.deploy.outputs.url }}"
+          echo "Published Backend URL: $URL"
+          curl -sfS "$URL/health" | grep -q '"status":"OK"'
+          STATUS_NO_AUTH=$(curl -s -o /dev/null -w "%{http_code}" "$URL/api/projects")
+          echo "GET /api/projects (no token) HTTP status: $STATUS_NO_AUTH"
+          if [ "$STATUS_NO_AUTH" != "401" ]; then
+            echo "ERROR: Expected 401 on unauthenticated /api/projects"
+            exit 1
+          fi

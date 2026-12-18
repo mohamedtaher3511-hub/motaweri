@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -37,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.motaweri.app.data.JobStatus
@@ -57,13 +59,61 @@ import com.motaweri.app.ui.theme.Slate950
 @Composable
 fun AuthScreen(
     state: MainUiState,
-    onSignIn: (UserAccount) -> Unit,
+    onSignIn: (UserAccount, String?) -> Unit,
+    onDismissPasscode: () -> Unit,
     onUpdateServerUrl: (String) -> Unit,
     onToggleLanguage: (Boolean) -> Unit,
     onRetryConnect: () -> Unit
 ) {
     var serverInput by remember(state.serverUrl) { mutableStateOf(state.serverUrl) }
+    var passcodeInput by remember(state.pendingPasscodeUser?.id) { mutableStateOf("") }
     val ar = state.isArabic
+
+    state.pendingPasscodeUser?.let { ownerUser ->
+        AlertDialog(
+            onDismissRequest = onDismissPasscode,
+            title = {
+                Text(
+                    text = if (ar) "رمز وصول المالك" else "Owner Access Code",
+                    color = Color.White
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = if (ar) "أدخل رمز الوصول الخاص بحساب ${ownerUser.name}"
+                        else "Enter access code for ${ownerUser.name}",
+                        color = Slate400,
+                        fontSize = 13.sp
+                    )
+                    OutlinedTextField(
+                        value = passcodeInput,
+                        onValueChange = { passcodeInput = it },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        label = { Text(if (ar) "رمز الوصول" else "Access Code") }
+                    )
+                    state.errorMessage?.let { err ->
+                        Text(text = err, color = Red400, fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { onSignIn(ownerUser, passcodeInput) },
+                    colors = ButtonDefaults.buttonColors(containerColor = Amber500)
+                ) {
+                    Text(if (ar) "دخول" else "Sign In", color = Slate950, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissPasscode) {
+                    Text(if (ar) "إلغاء" else "Cancel", color = Amber400)
+                }
+            },
+            containerColor = Slate900
+        )
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -193,7 +243,7 @@ fun AuthScreen(
                     .clip(RoundedCornerShape(14.dp))
                     .background(Slate800)
                     .border(1.dp, Slate700, RoundedCornerShape(14.dp))
-                    .clickable { onSignIn(user) }
+                    .clickable { onSignIn(user, null) }
                     .padding(14.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -202,10 +252,12 @@ fun AuthScreen(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(user.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     Text(roleLabel, color = Slate400, fontSize = 12.sp)
-                    Text(user.email, color = Slate400, fontSize = 11.sp)
+                    if (user.email.isNotBlank()) {
+                        Text(user.email, color = Slate400, fontSize = 11.sp)
+                    }
                 }
                 Button(
-                    onClick = { onSignIn(user) },
+                    onClick = { onSignIn(user, null) },
                     colors = ButtonDefaults.buttonColors(containerColor = Amber500)
                 ) {
                     Text(if (ar) "دخول" else "Enter", color = Slate950, fontWeight = FontWeight.Bold)
