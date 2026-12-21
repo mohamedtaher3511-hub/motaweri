@@ -1,16 +1,16 @@
+import 'dotenv/config';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import dotenv from 'dotenv';
 import { createMotaweriApp } from './src/server/app.ts';
-
-dotenv.config();
+import { assertProductionSecrets } from './src/server/security.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 async function startServer() {
+  assertProductionSecrets();
   const app = createMotaweriApp();
   const PORT = process.env.PORT || 3000;
 

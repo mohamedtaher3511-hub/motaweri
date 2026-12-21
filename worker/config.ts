@@ -2,6 +2,14 @@ import os from 'os';
 import path from 'path';
 import type { BuildLimitsConfig } from '../src/server/types.ts';
 
+export const DEFAULT_DEPS_ALLOWED_HOSTS: string[] = [
+  'registry.npmjs.org',
+  'repo.maven.apache.org',
+  'dl.google.com',
+  'plugins.gradle.org',
+  'services.gradle.org',
+];
+
 export interface WorkerConfig {
   serverUrl: string;
   workerName: string;
@@ -11,8 +19,14 @@ export interface WorkerConfig {
   workDir: string;
   androidImage: string;
   websiteImage: string;
-  /** Network mode for Stage 1 dependency preparation container only (default: 'bridge'). */
-  dockerDepsNetwork: 'bridge' | 'none';
+  /**
+   * Network mode for Stage 1 dependency preparation container only.
+   * Defaults to dedicated isolated 'motaweri-deps' network (ICC disabled + egress rules).
+   * Accepts 'none', 'bridge' (explicit opt-in), or 'motaweri-*' restricted network name.
+   */
+  dockerDepsNetwork: string;
+  /** Allowlisted package registry hostnames permitted for Stage 1 dependency resolution. */
+  dockerDepsAllowedHosts: string[];
   /** Network mode for Stage 2 untrusted build container (default & enforced: 'none'). */
   dockerBuildNetwork: 'none';
   dockerCpus: string;
@@ -28,6 +42,36 @@ function parsePositiveInt(val: string | undefined, fallback: number, min: number
   const n = Number(val);
   if (!Number.isFinite(n) || n <= 0) return fallback;
   return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+/**
+ * Validates Stage 1 dependency preparation network mode.
+ * Rejects unsafe modes such as 'host' or 'container:*' by falling back to 'none'.
+ */
+export function sanitizeDepsNetworkMode(raw: string | undefined): string {
+  const mode = (raw || '').trim();
+  if (!mode) return 'motaweri-deps';
+  if (mode === 'none' || mode === 'bridge') return mode;
+  if (/^motaweri-[a-z0-9-]{2,40}$/.test(mode)) return mode;
+  return 'none';
+}
+
+/**
+ * Validates an allowlist of registry hostnames (blocks wildcards, IPs, localhost, schemes, paths).
+ */
+export function validateAllowedDepsHosts(raw: string | undefined): string[] {
+  const entries = raw
+    ? raw.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+    : DEFAULT_DEPS_ALLOWED_HOSTS;
+  const safe: string[] = [];
+  for (const host of entries) {
+    if (host.includes('*') || host.includes('/') || host.includes(':') || host.includes(' ')) continue;
+    if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) continue;
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) continue;
+    if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(host)) continue;
+    safe.push(host);
+  }
+  return Array.from(new Set(safe.length > 0 ? safe : DEFAULT_DEPS_ALLOWED_HOSTS));
 }
 
 /**
@@ -55,8 +99,10 @@ export function reconcileConfigWithLimits(
 export function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env): WorkerConfig {
   const serverUrl = (env.MOTAWERI_SERVER_URL || 'http://127.0.0.1:3000').replace(/\/+$/, '');
   const workerToken = (env.MOTAWERI_WORKER_TOKEN || env.MOTAWERI_BUILD_WORKER_TOKEN || '').trim();
-  const depsNetworkRaw = (env.MOTAWERI_DOCKER_DEPS_NETWORK || env.MOTAWERI_DOCKER_NETWORK || 'bridge').trim();
-  const dockerDepsNetwork: 'bridge' | 'none' = depsNetworkRaw === 'none' ? 'none' : 'bridge';
+  const dockerDepsNetwork = sanitizeDepsNetworkMode(
+    env.MOTAWERI_DOCKER_DEPS_NETWORK || env.MOTAWERI_DOCKER_NETWORK
+  );
+  const dockerDepsAllowedHosts = validateAllowedDepsHosts(env.MOTAWERI_DEPS_ALLOWED_HOSTS);
 
   return {
     serverUrl,
@@ -68,6 +114,7 @@ export function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env): WorkerCo
     androidImage: (env.MOTAWERI_DOCKER_ANDROID_IMAGE || 'motaweri-builder-android:latest').trim(),
     websiteImage: (env.MOTAWERI_DOCKER_WEBSITE_IMAGE || 'motaweri-builder-website:latest').trim(),
     dockerDepsNetwork,
+    dockerDepsAllowedHosts,
     // Untrusted compilation/test stage is strictly offline after dependency preparation
     dockerBuildNetwork: 'none',
     dockerCpus: (env.MOTAWERI_DOCKER_CPUS || '2').trim(),

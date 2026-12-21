@@ -2,15 +2,9 @@ import crypto from 'crypto';
 import { spawnSync } from 'child_process';
 import fs from 'fs';
 import { ArtifactKind, PublicWorkerRecord, WorkerRecord } from './types.ts';
-import { sha256Hex } from './security.ts';
+import { resolveRequiredSigningKey, sha256Hex } from './security.ts';
 
-const SOURCE_TOKEN_SIGNING_KEY = (() => {
-  const configured = process.env.SOURCE_TOKEN_SECRET?.trim() || process.env.SESSION_SECRET?.trim();
-  if (configured && configured.length >= 16) {
-    return crypto.createHash('sha256').update(`source-token:${configured}`).digest();
-  }
-  return crypto.randomBytes(32);
-})();
+const SOURCE_TOKEN_SIGNING_KEY = resolveRequiredSigningKey('SOURCE_TOKEN_SECRET', 'source-token');
 
 export interface SourceDownloadTokenPayload {
   jobId: string;

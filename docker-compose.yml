@@ -1,15 +1,13 @@
-# MOTAWERI — Self-Hosted Docker Compose Stack (Server + Isolated Build Worker)
+# MOTAWERI — Self-Hosted Docker Compose Stack (Hardened Phase 3)
 # Zero mandatory paid cloud services. All secrets are supplied via your local .env file.
 #
-# Quick start on a Linux host with Docker Engine + Compose v2:
-#   1. cp .env.example .env   # fill in SESSION_SECRET, SOURCE_TOKEN_SECRET, OWNER_ACCESS_CODE, AI key (optional)
-#   2. docker compose --profile images build
-#   3. docker compose up -d motaweri-server
-#   4. Sign in as OWNER -> Owner Admin Panel -> register a worker -> copy mwk_... into MOTAWERI_WORKER_TOKEN in .env
-#   5. docker compose up -d motaweri-worker
-#
-# Note: Build worker mounts /var/run/docker.sock ONLY on the orchestrator process so it can spawn
-# locked-down sibling containers. Untrusted build containers NEVER mount docker.sock or host secrets.
+# Security Architecture:
+#   - SESSION_SECRET and SOURCE_TOKEN_SECRET are REQUIRED in production (fail-closed startup).
+#   - ONLY docker-socket-proxy mounts /var/run/docker.sock (read-only) with a strict API allowlist.
+#   - motaweri-server has ZERO access to docker.sock or docker_proxy_net.
+#   - motaweri-worker runs non-root (1000:1000), cap_drop ALL, read-only rootfs, NO direct docker.sock mount.
+#   - Stage 1 dependency prep uses isolated motaweri-deps network (ICC disabled + DOCKER-USER egress rules).
+#   - Stage 2 untrusted build containers ALWAYS run with --network none and read-only /deps-cache.
 
 services:
   motaweri-server:
@@ -19,6 +17,13 @@ services:
     image: motaweri-server:latest
     container_name: motaweri-server
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,noexec,size=256m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "${MOTAWERI_HTTP_PORT:-3000}:3000"
     environment:
@@ -32,17 +37,66 @@ services:
       LOCAL_AI_MODEL: ${LOCAL_AI_MODEL:-}
       LOCAL_AI_API_KEY: ${LOCAL_AI_API_KEY:-}
       OWNER_ACCESS_CODE: ${OWNER_ACCESS_CODE:-}
-      SESSION_SECRET: ${SESSION_SECRET:-}
-      SOURCE_TOKEN_SECRET: ${SOURCE_TOKEN_SECRET:-}
+      SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET must be set (>=32 random chars) in .env for production}
+      SOURCE_TOKEN_SECRET: ${SOURCE_TOKEN_SECRET:?SOURCE_TOKEN_SECRET must be set (>=32 distinct random chars) in .env for production}
       MOTAWERI_BUILD_WORKER_TOKEN: ${MOTAWERI_BUILD_WORKER_TOKEN:-}
     volumes:
       - motaweri_data:/data
+    networks:
+      - motaweri_backend
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/health"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 20s
+
+  # Scoped Docker API proxy — the ONLY container allowed to touch /var/run/docker.sock (read-only)
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:0.3.0
+    container_name: motaweri-docker-proxy
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /run:rw,nosuid,noexec,size=32m
+      - /tmp:rw,nosuid,noexec,size=32m
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      # Minimal API allowlist required for launching/inspecting/stopping isolated sibling build containers
+      LOG_LEVEL: warning
+      CONTAINERS: "1"
+      IMAGES: "1"
+      POST: "1"
+      INFO: "1"
+      PING: "1"
+      VERSION: "1"
+      ALLOW_START: "1"
+      ALLOW_STOP: "1"
+      # Explicitly deny privileged/destructive Docker control-plane APIs
+      ALLOW_RESTART: "0"
+      AUTH: "0"
+      BUILD: "0"
+      COMMIT: "0"
+      CONFIGS: "0"
+      DISTRIBUTION: "0"
+      EVENTS: "0"
+      EXEC: "0"
+      GRPC: "0"
+      NETWORKS: "0"
+      NODES: "0"
+      PLUGINS: "0"
+      SECRETS: "0"
+      SERVICES: "0"
+      SESSION: "0"
+      SWARM: "0"
+      SYSTEM: "0"
+      TASKS: "0"
+      VOLUMES: "0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - docker_proxy_net
 
   motaweri-worker:
     build:
@@ -51,10 +105,24 @@ services:
     image: motaweri-worker:latest
     container_name: motaweri-worker
     restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,noexec,size=256m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    cpus: 1.0
+    mem_limit: 1g
+    pids_limit: 128
     depends_on:
       motaweri-server:
         condition: service_healthy
+      docker-socket-proxy:
+        condition: service_started
     environment:
+      DOCKER_HOST: tcp://docker-socket-proxy:2375
       MOTAWERI_SERVER_URL: ${MOTAWERI_WORKER_SERVER_URL:-http://motaweri-server:3000}
       MOTAWERI_WORKER_NAME: ${MOTAWERI_WORKER_NAME:-docker-worker-1}
       MOTAWERI_WORKER_TOKEN: ${MOTAWERI_WORKER_TOKEN:-${MOTAWERI_BUILD_WORKER_TOKEN:-}}
@@ -63,7 +131,8 @@ services:
       MOTAWERI_WORKER_DIR: /var/lib/motaweri-worker
       MOTAWERI_DOCKER_ANDROID_IMAGE: ${MOTAWERI_DOCKER_ANDROID_IMAGE:-motaweri-builder-android:latest}
       MOTAWERI_DOCKER_WEBSITE_IMAGE: ${MOTAWERI_DOCKER_WEBSITE_IMAGE:-motaweri-builder-website:latest}
-      MOTAWERI_DOCKER_DEPS_NETWORK: ${MOTAWERI_DOCKER_DEPS_NETWORK:-bridge}
+      MOTAWERI_DOCKER_DEPS_NETWORK: ${MOTAWERI_DOCKER_DEPS_NETWORK:-motaweri-deps}
+      MOTAWERI_DEPS_ALLOWED_HOSTS: ${MOTAWERI_DEPS_ALLOWED_HOSTS:-registry.npmjs.org,repo.maven.apache.org,dl.google.com,plugins.gradle.org,services.gradle.org}
       MOTAWERI_DOCKER_CPUS: ${MOTAWERI_DOCKER_CPUS:-2}
       MOTAWERI_DOCKER_MEMORY: ${MOTAWERI_DOCKER_MEMORY:-4g}
       MOTAWERI_DOCKER_PIDS: ${MOTAWERI_DOCKER_PIDS:-256}
@@ -72,8 +141,10 @@ services:
       MOTAWERI_MAX_ARTIFACT_MB: ${MOTAWERI_MAX_ARTIFACT_MB:-100}
     volumes:
       # Same host path mount is required so sibling Docker containers resolve bind mounts correctly
-      - /var/run/docker.sock:/var/run/docker.sock
       - ${MOTAWERI_WORKER_DIR:-/var/lib/motaweri-worker}:/var/lib/motaweri-worker
+    networks:
+      - motaweri_backend
+      - docker_proxy_net
 
   # Build-only image definitions (never started as long-running services)
   builder-website:
@@ -89,6 +160,25 @@ services:
       context: ./worker
       dockerfile: Dockerfile.android
     image: ${MOTAWERI_DOCKER_ANDROID_IMAGE:-motaweri-builder-android:latest}
+
+networks:
+  motaweri_backend:
+    driver: bridge
+  docker_proxy_net:
+    driver: bridge
+    internal: true
+  # Dedicated Stage 1 dependency-prep network (ICC disabled).
+  # Pair with `./scripts/self-hosted.sh restrict-deps-egress` on Linux host to block RFC1918/metadata/non-443 egress.
+  motaweri_deps_net:
+    name: motaweri-deps
+    driver: bridge
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.enable_icc: "false"
+      com.docker.network.bridge.enable_ip_masquerade: "true"
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
 
 volumes:
   motaweri_data:

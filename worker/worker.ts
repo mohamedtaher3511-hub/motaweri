@@ -9,6 +9,7 @@ import {
   redactSecrets,
   runContainerWithTimeout,
   safeExtractTarGz,
+  validateWorkspaceDependencyUrls,
 } from './dockerRunner.ts';
 import {
   buildAndroidReport,
@@ -221,6 +222,14 @@ async function runAndroidBuild(
     `[worker] Android metadata (${androidMeta.sourceFile || 'not found'}): minSdk=${androidMeta.minSdk ?? 'unknown'}, targetSdk=${androidMeta.targetSdk ?? 'unknown'}`
   );
 
+  const depUrlCheck = validateWorkspaceDependencyUrls(workspaceDir, config.dockerDepsAllowedHosts);
+  if (!depUrlCheck.allowed) {
+    throw new Error(
+      `Blocked disallowed dependency repository URL(s) before Stage 1: ${depUrlCheck.blockedUrls.join(', ')}`
+    );
+  }
+  allLogs.push(`[worker] Gradle dependency URLs verified against allowlist (${config.dockerDepsAllowedHosts.join(', ')}).`);
+
   // Stage 1: Dependency preparation (bounded network only for resolving Gradle dependencies)
   await client.reportProgress(
     job.jobId,
@@ -233,7 +242,10 @@ async function runAndroidBuild(
 
   const depsScript = `
 set -euo pipefail
-gradle --no-daemon --refresh-dependencies dependencies > /dev/null
+gradle --no-daemon --refresh-dependencies \
+  -Dorg.gradle.internal.http.connectionTimeout=60000 \
+  -Dorg.gradle.internal.http.socketTimeout=60000 \
+  dependencies > /dev/null
 echo "[stage1] Gradle dependencies prepared in /deps-cache/gradle"
 `.trim();
 
@@ -247,6 +259,7 @@ echo "[stage1] Gradle dependencies prepared in /deps-cache/gradle"
     depsCacheDir,
     command: ['bash', '-lc', depsScript],
     networkMode: config.dockerDepsNetwork,
+    depsAllowedHosts: config.dockerDepsAllowedHosts,
     cpus: config.dockerCpus,
     memory: config.dockerMemory,
     pidsLimit: config.dockerPids,
@@ -450,6 +463,14 @@ async function runWebsiteBuild(
   allLogs: string[],
   abortSignal: AbortSignal
 ) {
+  const depUrlCheck = validateWorkspaceDependencyUrls(workspaceDir, config.dockerDepsAllowedHosts);
+  if (!depUrlCheck.allowed) {
+    throw new Error(
+      `Blocked disallowed npm dependency URL(s) before Stage 1: ${depUrlCheck.blockedUrls.join(', ')}`
+    );
+  }
+  allLogs.push(`[worker] npm dependency URLs verified against allowlist (${config.dockerDepsAllowedHosts.join(', ')}).`);
+
   // Stage 1: Dependency preparation with --ignore-scripts (bounded network ONLY for fetching packages)
   await client.reportProgress(
     job.jobId,
@@ -463,9 +484,9 @@ async function runWebsiteBuild(
   const depsScript = `
 set -euo pipefail
 if [ -f package-lock.json ]; then
-  npm ci --ignore-scripts --no-audit --no-fund
+  npm ci --ignore-scripts --no-audit --no-fund --prefer-offline --fetch-retries=2 --fetch-timeout=60000
 else
-  npm install --ignore-scripts --no-audit --no-fund
+  npm install --ignore-scripts --no-audit --no-fund --prefer-offline --fetch-retries=2 --fetch-timeout=60000
 fi
 echo "[stage1] npm dependencies prepared with lifecycle scripts disabled"
 `.trim();
@@ -480,6 +501,7 @@ echo "[stage1] npm dependencies prepared with lifecycle scripts disabled"
     depsCacheDir,
     command: ['bash', '-lc', depsScript],
     networkMode: config.dockerDepsNetwork,
+    depsAllowedHosts: config.dockerDepsAllowedHosts,
     cpus: config.dockerCpus,
     memory: config.dockerMemory,
     pidsLimit: config.dockerPids,

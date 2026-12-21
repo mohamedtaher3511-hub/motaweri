@@ -3,7 +3,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import type { PlatformType, WorkerCapabilities } from '../src/server/types.ts';
-import type { WorkerConfig } from './config.ts';
+import { sanitizeDepsNetworkMode, validateAllowedDepsHosts, type WorkerConfig } from './config.ts';
 
 export type DockerStage = 'deps' | 'build';
 
@@ -17,6 +17,8 @@ export interface DockerRunSpec {
   command: string[];
   /** Used ONLY when phase === 'deps'. phase === 'build' is ALWAYS forced to 'none'. */
   networkMode?: string;
+  /** Optional allowlisted registry hosts for Stage 1 dependency prep only. */
+  depsAllowedHosts?: string[];
   cpus: string;
   memory: string;
   pidsLimit: string;
@@ -38,7 +40,7 @@ export function redactSecrets(input: string): string {
     .replace(/ghp_[0-9A-Za-z]{20,}/g, '[REDACTED_GITHUB_TOKEN]')
     .replace(/Bearer\s+[A-Za-z0-9._-]{16,}/gi, 'Bearer [REDACTED_TOKEN]')
     .replace(
-      /(GEMINI_API_KEY|LOCAL_AI_API_KEY|MOTAWERI_WORKER_TOKEN|MOTAWERI_BUILD_WORKER_TOKEN|SESSION_SECRET|SOURCE_TOKEN_SECRET|PASSWORD)\s*[:=]\s*[^\s"']+/gi,
+      /(GEMINI_API_KEY|LOCAL_AI_API_KEY|MOTAWERI_WORKER_TOKEN|MOTAWERI_BUILD_WORKER_TOKEN|SESSION_SECRET|SOURCE_TOKEN_SECRET|PASSWORD|DOCKER_HOST)\s*[:=]\s*[^\s"']+/gi,
       '$1=[REDACTED]'
     );
 }
@@ -93,34 +95,156 @@ export function detectDockerCapabilities(config: WorkerConfig): WorkerCapabiliti
   };
 }
 
+const FORBIDDEN_MOUNT_PREFIXES = ['/etc', '/proc', '/sys', '/dev', '/boot', '/var/run', '/run', '/root'];
+
+function assertSafeBindMountPath(label: string, rawPath: string): string {
+  const resolved = path.resolve(rawPath);
+  const canonical = fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
+  if (canonical === '/' || canonical.toLowerCase().includes('docker.sock')) {
+    throw new Error(`Unsafe Docker bind mount rejected for ${label}: ${canonical}`);
+  }
+  for (const prefix of FORBIDDEN_MOUNT_PREFIXES) {
+    if (canonical === prefix || canonical.startsWith(prefix + path.sep)) {
+      throw new Error(`Forbidden system path rejected for Docker bind mount ${label}: ${canonical}`);
+    }
+  }
+  return canonical;
+}
+
+export interface DepUrlCheckResult {
+  allowed: boolean;
+  blockedUrls: string[];
+}
+
+/**
+ * Inspects package/Gradle manifests before Stage 1 dependency preparation and blocks
+ * direct dependency URLs (http/https/git+/ssh) whose host is outside the registry allowlist.
+ */
+export function validateWorkspaceDependencyUrls(
+  workspaceDir: string,
+  allowedHosts: string[]
+): DepUrlCheckResult {
+  const safeHostSet = new Set(validateAllowedDepsHosts(allowedHosts.join(',')));
+  const blocked = new Set<string>();
+
+  const checkUrl = (rawUrl: string) => {
+    const cleaned = rawUrl.trim().replace(/^git\+/, '');
+    if (/^(?:ssh|git|ftp|file|github|gitlab|bitbucket):/i.test(cleaned)) {
+      blocked.add(rawUrl.trim().slice(0, 160));
+      return;
+    }
+    try {
+      const parsed = new URL(cleaned);
+      if (parsed.protocol !== 'https:') {
+        blocked.add(cleaned.slice(0, 160));
+        return;
+      }
+      if (!safeHostSet.has(parsed.hostname.toLowerCase())) {
+        blocked.add(cleaned.slice(0, 160));
+      }
+    } catch {
+      blocked.add(cleaned.slice(0, 160));
+    }
+  };
+
+  // 1. Check package.json dependency values strictly
+  const pkgPath = path.join(workspaceDir, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as Record<string, any>;
+      for (const section of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
+        const deps = pkg?.[section];
+        if (!deps || typeof deps !== 'object') continue;
+        for (const spec of Object.values(deps)) {
+          if (
+            typeof spec === 'string' &&
+            /^(?:https?:|git\+|(?:git|ssh|ftp|file|github|gitlab|bitbucket):)/i.test(spec.trim())
+          ) {
+            checkUrl(spec);
+          }
+        }
+      }
+    } catch {
+      // Malformed JSON will fail naturally during npm ci/install
+    }
+  }
+
+  // 2. Check package-lock.json resolved URLs (if lockfile is provided)
+  const lockPath = path.join(workspaceDir, 'package-lock.json');
+  if (fs.existsSync(lockPath)) {
+    const lockText = fs.readFileSync(lockPath, 'utf8');
+    const urlMatches = lockText.match(/"resolved"\s*:\s*"([^"]+)"/g) || [];
+    for (const m of urlMatches) {
+      const extracted = m.match(/"resolved"\s*:\s*"([^"]+)"/)?.[1];
+      if (extracted) checkUrl(extracted);
+    }
+  }
+
+  // 3. Check Gradle repository URLs
+  for (const rel of [
+    'settings.gradle.kts',
+    'settings.gradle',
+    'build.gradle.kts',
+    'build.gradle',
+    path.join('app', 'build.gradle.kts'),
+    path.join('app', 'build.gradle'),
+  ]) {
+    const full = path.join(workspaceDir, rel);
+    if (!fs.existsSync(full)) continue;
+    const content = fs.readFileSync(full, 'utf8');
+    const repoUrls = content.match(/(?:https?|ftp):\/\/[^\s"'`)]+/gi) || [];
+    for (const u of repoUrls) {
+      // Ignore standard XML schema URLs in comments or docs
+      if (/^https?:\/\/(?:www\.)?w3\.org\b|^https?:\/\/schemas\.android\.com\b/i.test(u)) continue;
+      checkUrl(u);
+    }
+  }
+
+  return {
+    allowed: blocked.size === 0,
+    blockedUrls: Array.from(blocked),
+  };
+}
+
 /**
  * Pure builder for hardened two-stage Docker run arguments:
- * - phase === 'deps': bounded network (default 'bridge', or 'none' for strict offline caches),
- *   writable /deps-cache ONLY for resolving npm/Gradle dependencies with scripts disabled.
+ * - phase === 'deps': restricted network ONLY ('motaweri-deps' / 'motaweri-*', 'none', or explicit 'bridge'),
+ *   rejects 'host'/'container:*', blocks internal/metadata hosts via --add-host, writable /deps-cache ONLY.
  * - phase === 'build': ALWAYS enforces '--network none' with /deps-cache mounted read-only!
  * - Both stages enforce: non-root (1000:1000), --cap-drop=ALL, --security-opt=no-new-privileges,
- *   --read-only rootfs, bounded tmpfs, CPU/memory/swap/PID limits, NO Docker socket, NO secrets.
+ *   --read-only rootfs, bounded tmpfs, CPU/memory/swap/PID limits, NO Docker socket, NO DOCKER_HOST, NO secrets.
  */
 export function buildDockerRunArgs(spec: DockerRunSpec): string[] {
-  const resolvedWs = path.resolve(spec.workspaceDir);
-  const resolvedOut = path.resolve(spec.outDir);
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,100}$/.test(spec.containerName)) {
+    throw new Error(`Invalid Docker container name rejected: ${spec.containerName}`);
+  }
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,200}$/.test(spec.image)) {
+    throw new Error(`Invalid Docker image name rejected: ${spec.image}`);
+  }
 
-  // Build stage is strictly offline; only dependency preparation may use bridge networking
+  const resolvedWs = assertSafeBindMountPath('workspaceDir', spec.workspaceDir);
+  const resolvedOut = assertSafeBindMountPath('outDir', spec.outDir);
+
+  // Build stage is strictly offline; deps stage allows only validated restricted networks (never 'host'/'container:*')
   const safeNetwork =
-    spec.phase === 'deps' && spec.networkMode === 'bridge' ? 'bridge' : 'none';
+    spec.phase === 'deps' ? sanitizeDepsNetworkMode(spec.networkMode) : 'none';
 
   const args: string[] = [
     'run',
     '--rm',
     '--name',
     spec.containerName,
+    '--label',
+    'motaweri.managed=true',
+    '--label',
+    `motaweri.stage=${spec.phase}`,
     '--user',
     '1000:1000',
     '--cap-drop=ALL',
     '--security-opt=no-new-privileges',
     '--read-only',
     '--tmpfs',
-    '/tmp:rw,nosuid,size=1g',
+    '/tmp:rw,nosuid,noexec,size=1g',
     '--tmpfs',
     '/home/builder:rw,nosuid,size=1g',
     '--network',
@@ -145,15 +269,30 @@ export function buildDockerRunArgs(spec: DockerRunSpec): string[] {
     `${resolvedOut}:/out:rw`,
   ];
 
+  // Block cloud metadata and internal orchestration control-plane hosts inside Stage 1 dependency prep
+  if (spec.phase === 'deps' && safeNetwork !== 'none') {
+    const blockedHosts = [
+      'metadata.google.internal',
+      'instance-data',
+      'motaweri-server',
+      'docker-socket-proxy',
+    ];
+    for (const h of blockedHosts) {
+      args.push('--add-host', `${h}:127.0.0.1`);
+    }
+    const allowedHosts = validateAllowedDepsHosts(spec.depsAllowedHosts?.join(','));
+    args.push('--env', `MOTAWERI_DEPS_ALLOWED_HOSTS=${allowedHosts.join(',')}`);
+  }
+
   if (spec.depsCacheDir) {
-    const resolvedCache = path.resolve(spec.depsCacheDir);
+    const resolvedCache = assertSafeBindMountPath('depsCacheDir', spec.depsCacheDir);
     const cacheMode = spec.phase === 'deps' ? 'rw' : 'ro';
     args.push('--volume', `${resolvedCache}:/deps-cache:${cacheMode}`);
   }
 
   args.push('--workdir', '/workspace');
 
-  // Allow only explicitly whitelisted non-secret build variables
+  // Allow only explicitly whitelisted non-secret build variables (never DOCKER_HOST or API keys)
   const allowedEnvKeys = new Set(['BUILD_AAB', 'JOB_ID', 'CI', 'MOTAWERI_STAGE']);
   if (spec.extraEnv) {
     for (const [k, v] of Object.entries(spec.extraEnv)) {

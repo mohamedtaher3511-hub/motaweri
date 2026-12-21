@@ -6,7 +6,7 @@ import { Store, store as defaultStore } from './store.ts';
 import { BanjarAgent } from './agent.ts';
 import { BuildEngine } from './buildEngine.ts';
 import { createConfiguredAiProvider } from './aiProvider.ts';
-import { sanitizeIdentifier, sha256Hex } from './security.ts';
+import { assertProductionSecrets, resolveRequiredSigningKey, sanitizeIdentifier, sha256Hex } from './security.ts';
 import {
   generateWorkerCredentials,
   redactSecrets,
@@ -33,13 +33,7 @@ import {
 } from './types.ts';
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
-const SESSION_SIGNING_KEY = (() => {
-  const configured = process.env.SESSION_SECRET?.trim();
-  if (configured && configured.length >= 16) {
-    return crypto.createHash('sha256').update(configured).digest();
-  }
-  return crypto.randomBytes(32);
-})();
+const SESSION_SIGNING_KEY = resolveRequiredSigningKey('SESSION_SECRET', 'session-token');
 
 const ARTIFACT_SLUG_TO_KIND: Record<string, { kind: ArtifactKind; mime: string }> = {
   apk: { kind: 'APK', mime: 'application/vnd.android.package-archive' },
@@ -205,6 +199,7 @@ export interface MotaweriAppOptions {
 }
 
 export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Express {
+  assertProductionSecrets();
   const appStore = options.store || defaultStore;
   const getBootstrapWorkerToken = () =>
     (options.workerBootstrapToken !== undefined

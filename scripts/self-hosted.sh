@@ -134,9 +134,45 @@ case "$CMD" in
     echo "Restore completed and services restarted."
     ;;
 
+  restrict-deps-egress)
+    require_docker
+    SUBNET="${MOTAWERI_DEPS_SUBNET:-172.30.0.0/24}"
+    if ! command -v iptables >/dev/null 2>&1; then
+      echo "ERROR: iptables is required on the Linux host to enforce egress firewall rules." >&2
+      exit 1
+    fi
+    echo "Applying DOCKER-USER egress restrictions for Stage 1 network ($SUBNET)..."
+    # Remove any prior identical rules so re-running stays idempotent
+    for cidr in 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4; do
+      iptables -D DOCKER-USER -s "$SUBNET" -d "$cidr" -j DROP 2>/dev/null || true
+    done
+    iptables -D DOCKER-USER -s "$SUBNET" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
+    iptables -D DOCKER-USER -s "$SUBNET" -p udp --dport 53 -j ACCEPT 2>/dev/null || true
+    iptables -D DOCKER-USER -s "$SUBNET" -p tcp --dport 53 -j ACCEPT 2>/dev/null || true
+    iptables -D DOCKER-USER -s "$SUBNET" -p tcp --dport 443 -j ACCEPT 2>/dev/null || true
+    iptables -D DOCKER-USER -s "$SUBNET" -j DROP 2>/dev/null || true
+    # Insert bottom-up so evaluation order is: private/special DROP -> ESTABLISHED/DNS/HTTPS ACCEPT -> final DROP
+    iptables -I DOCKER-USER 1 -s "$SUBNET" -j DROP
+    iptables -I DOCKER-USER 1 -s "$SUBNET" -p tcp --dport 443 -j ACCEPT
+    iptables -I DOCKER-USER 1 -s "$SUBNET" -p tcp --dport 53 -j ACCEPT
+    iptables -I DOCKER-USER 1 -s "$SUBNET" -p udp --dport 53 -j ACCEPT
+    iptables -I DOCKER-USER 1 -s "$SUBNET" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    for cidr in 224.0.0.0/4 192.168.0.0/16 172.16.0.0/12 169.254.0.0/16 127.0.0.0/8 100.64.0.0/10 10.0.0.0/8; do
+      iptables -I DOCKER-USER 1 -s "$SUBNET" -d "$cidr" -j DROP
+    done
+    if [ -n "${MOTAWERI_DEPS_SUBNET_V6:-}" ] && command -v ip6tables >/dev/null 2>&1; then
+      ip6tables -D DOCKER-USER -s "$MOTAWERI_DEPS_SUBNET_V6" -j DROP 2>/dev/null || true
+      ip6tables -I DOCKER-USER 1 -s "$MOTAWERI_DEPS_SUBNET_V6" -j DROP
+      echo "Applied IPv6 DROP rule for $MOTAWERI_DEPS_SUBNET_V6."
+    elif command -v ip6tables >/dev/null 2>&1; then
+      echo "Note: IPv6 is disabled on motaweri-deps (enable_ipv6: false). Set MOTAWERI_DEPS_SUBNET_V6 to add explicit ip6tables DROP rules."
+    fi
+    echo "Applied egress rules: only DNS (53) and HTTPS (443) to public internet allowed from $SUBNET."
+    ;;
+
   *)
     echo "Unknown command: $CMD" >&2
-    echo "Valid commands: preflight | build-images | verify-images | up | down | status | logs | backup | restore" >&2
+    echo "Valid commands: preflight | build-images | verify-images | restrict-deps-egress | up | down | status | logs | backup | restore" >&2
     exit 1
     ;;
 esac

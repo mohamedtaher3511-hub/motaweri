@@ -1,4 +1,5 @@
-# MOTAWERI Self-Hosted Build Worker Orchestrator
+# MOTAWERI Self-Hosted Build Worker Orchestrator (Non-Root, Socket-Proxy Only)
+# Does NOT mount /var/run/docker.sock directly; connects via DOCKER_HOST to an internal-only docker-socket-proxy.
 # Launches isolated sibling Docker containers (--network none on build stage, no secrets, no docker.sock inside builds).
 FROM node:22-bookworm-slim
 
@@ -8,7 +9,8 @@ ENV NODE_ENV=production \
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl docker.io python3 tar gzip && \
     rm -rf /var/lib/apt/lists/* && \
-    mkdir -p /var/lib/motaweri-worker
+    mkdir -p /var/lib/motaweri-worker && \
+    chown -R 1000:1000 /var/lib/motaweri-worker
 
 WORKDIR /app
 COPY package.json bun.lock* ./
@@ -16,7 +18,9 @@ RUN npm install --omit=dev --no-audit --no-fund && npm cache clean --force
 
 COPY worker ./worker
 COPY src/server/types.ts ./src/server/types.ts
+RUN chown -R 1000:1000 /app
 
+USER 1000:1000
 VOLUME ["/var/lib/motaweri-worker"]
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \

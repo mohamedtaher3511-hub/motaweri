@@ -246,3 +246,116 @@ export function detectLanguageFromPath(filePath: string): string {
   if (lower.endsWith('.md')) return 'markdown';
   return 'text';
 }
+
+const WEAK_SECRET_SUBSTRINGS = [
+  'changeme',
+  'change_me',
+  'change-me',
+  'placeholder',
+  'example',
+  'your_secret',
+  'my_secret',
+  'default_secret',
+  'motaweri-secret',
+  'test-secret',
+  'dev-secret',
+  '12345678',
+  'abcdefgh',
+  'password',
+  'secretsecret',
+];
+
+export interface SecretValidationResult {
+  valid: boolean;
+  reason?: string;
+}
+
+function shannonEntropyBitsPerChar(value: string): number {
+  const counts = new Map<string, number>();
+  for (const ch of value) {
+    counts.set(ch, (counts.get(ch) || 0) + 1);
+  }
+  let entropy = 0;
+  const len = value.length;
+  for (const count of counts.values()) {
+    const p = count / len;
+    entropy -= p * Math.log2(p);
+  }
+  return entropy;
+}
+
+/**
+ * Validates that a signing secret meets production strength requirements:
+ * - non-empty and at least 32 characters long
+ * - not a common placeholder or weak literal
+ * - at least 10 distinct characters and Shannon entropy >= 3.0 bits/char
+ */
+export function validateSecretStrength(name: string, value: string | undefined): SecretValidationResult {
+  const trimmed = (value || '').trim();
+  if (!trimmed) {
+    return { valid: false, reason: `${name} is required in production and cannot be empty.` };
+  }
+  if (trimmed.length < 32) {
+    return { valid: false, reason: `${name} must be at least 32 characters long in production.` };
+  }
+  const lower = trimmed.toLowerCase();
+  if (WEAK_SECRET_SUBSTRINGS.some((s) => lower.includes(s))) {
+    return { valid: false, reason: `${name} contains a weak or placeholder pattern.` };
+  }
+  const uniqueChars = new Set(trimmed).size;
+  if (uniqueChars < 10) {
+    return { valid: false, reason: `${name} has insufficient entropy (fewer than 10 distinct characters).` };
+  }
+  if (shannonEntropyBitsPerChar(trimmed) < 3.0) {
+    return { valid: false, reason: `${name} has insufficient entropy (entropy below 3.0 bits/char).` };
+  }
+  return { valid: true };
+}
+
+/**
+ * Enforces that SESSION_SECRET and SOURCE_TOKEN_SECRET are both explicitly set,
+ * strong, and distinct when NODE_ENV === 'production'.
+ * Throws an Error without leaking secret values.
+ */
+export function assertProductionSecrets(env: NodeJS.ProcessEnv = process.env): void {
+  if (env.NODE_ENV !== 'production') {
+    return;
+  }
+  const sessionCheck = validateSecretStrength('SESSION_SECRET', env.SESSION_SECRET);
+  if (!sessionCheck.valid) {
+    throw new Error(`[MOTAWERI SECURITY] Startup aborted: ${sessionCheck.reason}`);
+  }
+  const sourceCheck = validateSecretStrength('SOURCE_TOKEN_SECRET', env.SOURCE_TOKEN_SECRET);
+  if (!sourceCheck.valid) {
+    throw new Error(`[MOTAWERI SECURITY] Startup aborted: ${sourceCheck.reason}`);
+  }
+  const a = crypto.createHash('sha256').update(env.SESSION_SECRET!.trim()).digest();
+  const b = crypto.createHash('sha256').update(env.SOURCE_TOKEN_SECRET!.trim()).digest();
+  if (crypto.timingSafeEqual(a, b)) {
+    throw new Error(
+      '[MOTAWERI SECURITY] Startup aborted: SESSION_SECRET and SOURCE_TOKEN_SECRET must be distinct values in production.'
+    );
+  }
+}
+
+/**
+ * Resolves a domain-separated HMAC signing key.
+ * - In production: fails closed if the dedicated env var is missing/weak.
+ * - Outside production: uses configured value when >=16 chars, otherwise generates an ephemeral in-memory random key.
+ */
+export function resolveRequiredSigningKey(
+  envName: 'SESSION_SECRET' | 'SOURCE_TOKEN_SECRET',
+  domainLabel: string,
+  env: NodeJS.ProcessEnv = process.env
+): Buffer {
+  const configured = env[envName]?.trim();
+  if (env.NODE_ENV === 'production') {
+    assertProductionSecrets(env);
+    return crypto.createHash('sha256').update(`${domainLabel}:${configured!}`).digest();
+  }
+  if (configured && configured.length >= 16) {
+    return crypto.createHash('sha256').update(`${domainLabel}:${configured}`).digest();
+  }
+  return crypto.randomBytes(32);
+}
+

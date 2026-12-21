@@ -8,11 +8,23 @@ import path from 'path';
 import { createMotaweriApp } from '../src/server/app.ts';
 import { Store } from '../src/server/store.ts';
 import { inspectTarGzArchive } from '../src/server/workerAuth.ts';
-import { buildDockerRunArgs, redactSecrets as redactWorkerSecrets, safeExtractTarGz } from '../worker/dockerRunner.ts';
-import { computeUnifiedHeartbeatMs, loadWorkerConfig, reconcileConfigWithLimits } from '../worker/config.ts';
+import {
+  buildDockerRunArgs,
+  redactSecrets as redactWorkerSecrets,
+  safeExtractTarGz,
+  validateWorkspaceDependencyUrls,
+} from '../worker/dockerRunner.ts';
+import {
+  computeUnifiedHeartbeatMs,
+  loadWorkerConfig,
+  reconcileConfigWithLimits,
+  sanitizeDepsNetworkMode,
+  validateAllowedDepsHosts,
+} from '../worker/config.ts';
 import { WorkerApiClient } from '../worker/client.ts';
 import { extractAndroidMetadataFromWorkspace } from '../worker/report.ts';
 import { LeaseHeartbeatLoop } from '../worker/worker.ts';
+import { assertProductionSecrets } from '../src/server/security.ts';
 import type { Project, ProjectJob } from '../src/server/types.ts';
 
 function sha256(buf: Buffer): string {
@@ -1054,7 +1066,265 @@ android {
       assert.strictEqual(netLoop.getNetworkFailures(), 1);
     });
 
-    console.log(`\nALL ${passed.length}/19 PHASE 2.1 VERIFICATION CHECKS PASSED.`);
+    // 20. Phase 3 Security: Docker Worker & Socket Proxy hardening
+    await check('20. Docker worker isolated behind docker-socket-proxy with non-root & no DOCKER_HOST leak into builds', () => {
+      const compose = fs.readFileSync(path.resolve(process.cwd(), 'docker-compose.yml'), 'utf8');
+      assert(compose.includes('docker-socket-proxy:'), 'Expected docker-socket-proxy service');
+      assert(compose.includes('internal: true'), 'Expected internal-only docker_proxy_net');
+      assert(compose.includes('ALLOW_START: "1"') && compose.includes('EXEC: "0"') && compose.includes('VOLUMES: "0"'));
+      const workerBlock = compose.split('\n  motaweri-worker:\n')[1]?.split('\n  builder-website:\n')[0] || '';
+      assert(workerBlock.length > 100, 'Expected complete motaweri-worker service block');
+      assert(!workerBlock.includes('/var/run/docker.sock'), 'Worker must NOT mount docker.sock directly');
+      assert(workerBlock.includes('user: "1000:1000"'), 'Worker must run non-root');
+      assert(workerBlock.includes('DOCKER_HOST: tcp://docker-socket-proxy:2375'));
+
+      assert.throws(() =>
+        buildDockerRunArgs({
+          containerName: '../bad-name',
+          image: 'motaweri-builder-website:latest',
+          phase: 'build',
+          workspaceDir: tempWorkDir,
+          outDir: tempWorkDir,
+          command: ['echo', 'x'],
+          cpus: '1',
+          memory: '1g',
+          pidsLimit: '64',
+        })
+      );
+
+      const safeBuildArgs = buildDockerRunArgs({
+        containerName: 'motaweri-sec-build',
+        image: 'motaweri-builder-website:latest',
+        phase: 'build',
+        workspaceDir: tempWorkDir,
+        outDir: tempWorkDir,
+        command: ['echo', 'ok'],
+        cpus: '1',
+        memory: '1g',
+        pidsLimit: '64',
+        extraEnv: { DOCKER_HOST: 'tcp://docker-socket-proxy:2375', JOB_ID: 'j1' } as any,
+      }).join(' ');
+      assert(!safeBuildArgs.includes('DOCKER_HOST'));
+      assert(!safeBuildArgs.includes('docker-socket-proxy'));
+      assert(safeBuildArgs.includes('motaweri.managed=true'));
+      assert(safeBuildArgs.includes('noexec'));
+
+      // Forbidden host bind mounts must be rejected for workspace, outDir, and depsCacheDir
+      for (const badPath of ['/etc', '/var/run/docker.sock', '/root/secret']) {
+        assert.throws(() =>
+          buildDockerRunArgs({
+            containerName: 'motaweri-bad-ws',
+            image: 'motaweri-builder-website:latest',
+            phase: 'build',
+            workspaceDir: badPath,
+            outDir: tempWorkDir,
+            command: ['echo', 'x'],
+            cpus: '1',
+            memory: '1g',
+            pidsLimit: '64',
+          })
+        );
+        assert.throws(() =>
+          buildDockerRunArgs({
+            containerName: 'motaweri-bad-out',
+            image: 'motaweri-builder-website:latest',
+            phase: 'build',
+            workspaceDir: tempWorkDir,
+            outDir: badPath,
+            command: ['echo', 'x'],
+            cpus: '1',
+            memory: '1g',
+            pidsLimit: '64',
+          })
+        );
+        assert.throws(() =>
+          buildDockerRunArgs({
+            containerName: 'motaweri-bad-cache',
+            image: 'motaweri-builder-website:latest',
+            phase: 'deps',
+            workspaceDir: tempWorkDir,
+            outDir: tempWorkDir,
+            depsCacheDir: badPath,
+            command: ['echo', 'x'],
+            cpus: '1',
+            memory: '1g',
+            pidsLimit: '64',
+          })
+        );
+      }
+    });
+
+    // 21. Phase 3 Security: Restricted Stage 1 dependency prep network & registry host allowlist
+    await check('21. Stage 1 deps network rejects host/container modes, blocks metadata/internal hosts, and sanitizes allowlist', () => {
+      assert.strictEqual(sanitizeDepsNetworkMode(undefined), 'motaweri-deps');
+      assert.strictEqual(sanitizeDepsNetworkMode('motaweri-deps'), 'motaweri-deps');
+      assert.strictEqual(sanitizeDepsNetworkMode('none'), 'none');
+      assert.strictEqual(sanitizeDepsNetworkMode('bridge'), 'bridge');
+      assert.strictEqual(sanitizeDepsNetworkMode('host'), 'none');
+      assert.strictEqual(sanitizeDepsNetworkMode('container:motaweri-server'), 'none');
+      assert.strictEqual(sanitizeDepsNetworkMode('arbitrary-untrusted'), 'none');
+
+      const hosts = validateAllowedDepsHosts(
+        'registry.npmjs.org,*,localhost,127.0.0.1,169.254.169.254,http://evil.com,foo.internal,dl.google.com'
+      );
+      assert.deepStrictEqual(hosts, ['registry.npmjs.org', 'dl.google.com']);
+
+      const depsArgs = buildDockerRunArgs({
+        containerName: 'motaweri-sec-deps',
+        image: 'motaweri-builder-website:latest',
+        phase: 'deps',
+        workspaceDir: tempWorkDir,
+        outDir: tempWorkDir,
+        depsCacheDir: path.join(tempWorkDir, 'deps-cache'),
+        command: ['echo', 'ok'],
+        networkMode: 'host', // Must be forced to 'none'
+        depsAllowedHosts: hosts,
+        cpus: '1',
+        memory: '1g',
+        pidsLimit: '64',
+      }).join(' ');
+      assert(depsArgs.includes('--network none'));
+
+      const restrictedDepsArgs = buildDockerRunArgs({
+        containerName: 'motaweri-sec-deps-net',
+        image: 'motaweri-builder-website:latest',
+        phase: 'deps',
+        workspaceDir: tempWorkDir,
+        outDir: tempWorkDir,
+        depsCacheDir: path.join(tempWorkDir, 'deps-cache'),
+        command: ['echo', 'ok'],
+        networkMode: 'motaweri-deps',
+        depsAllowedHosts: hosts,
+        cpus: '1',
+        memory: '1g',
+        pidsLimit: '64',
+      }).join(' ');
+      assert(restrictedDepsArgs.includes('--network motaweri-deps'));
+      assert(restrictedDepsArgs.includes('--add-host metadata.google.internal:127.0.0.1'));
+      assert(restrictedDepsArgs.includes('--add-host motaweri-server:127.0.0.1'));
+      assert(restrictedDepsArgs.includes('--add-host docker-socket-proxy:127.0.0.1'));
+      assert(restrictedDepsArgs.includes('MOTAWERI_DEPS_ALLOWED_HOSTS=registry.npmjs.org,dl.google.com'));
+
+      // Verify compose disables IPv6 on motaweri_deps_net and script blocks special IPv4 ranges
+      const composeText = fs.readFileSync(path.resolve(process.cwd(), 'docker-compose.yml'), 'utf8');
+      assert(composeText.includes('enable_ipv6: false'), 'Expected enable_ipv6: false on motaweri_deps_net');
+      const scriptText = fs.readFileSync(path.resolve(process.cwd(), 'scripts/self-hosted.sh'), 'utf8');
+      assert(scriptText.includes('100.64.0.0/10') && scriptText.includes('127.0.0.0/8') && scriptText.includes('224.0.0.0/4'));
+
+      // Verify pre-Stage-1 manifest URL inspection blocks disallowed hosts and insecure protocols
+      const safeWs = path.join(tempWorkDir, 'deps-safe-ws');
+      fs.mkdirSync(safeWs, { recursive: true });
+      fs.writeFileSync(
+        path.join(safeWs, 'package-lock.json'),
+        JSON.stringify({
+          packages: {
+            'node_modules/a': { resolved: 'https://registry.npmjs.org/a/-/a-1.0.0.tgz' },
+          },
+        })
+      );
+      fs.writeFileSync(
+        path.join(safeWs, 'settings.gradle.kts'),
+        `dependencyResolutionManagement { repositories { maven { url = uri("https://dl.google.com/dl/android/maven2/") } } }`
+      );
+      const okCheck = validateWorkspaceDependencyUrls(safeWs, hosts);
+      assert.strictEqual(okCheck.allowed, true, `Expected safe deps to pass, got: ${okCheck.blockedUrls.join(', ')}`);
+
+      const badWs = path.join(tempWorkDir, 'deps-bad-ws');
+      fs.mkdirSync(badWs, { recursive: true });
+      fs.writeFileSync(
+        path.join(badWs, 'package.json'),
+        JSON.stringify({
+          dependencies: {
+            evilPkg: 'https://evil.example/pkg.tgz',
+            sshPkg: 'git+ssh://git@github.com/org/private.git',
+            httpPkg: 'http://registry.npmjs.org/foo/-/foo-1.0.0.tgz',
+          },
+        })
+      );
+      fs.writeFileSync(
+        path.join(badWs, 'build.gradle'),
+        `repositories { maven { url 'https://attacker.example/maven2' } }`
+      );
+      const badCheck = validateWorkspaceDependencyUrls(badWs, hosts);
+      assert.strictEqual(badCheck.allowed, false);
+      assert.strictEqual(badCheck.blockedUrls.length, 4);
+    });
+
+    // 22. Phase 3 Security: Mandatory strong SESSION_SECRET & SOURCE_TOKEN_SECRET in production
+    await check('22. Production mode rejects missing, weak, placeholder, or identical signing secrets (unit + subprocess)', () => {
+      const strongA = crypto.randomBytes(32).toString('hex');
+      const strongB = crypto.randomBytes(32).toString('hex');
+
+      // Dev mode does not throw when unset
+      assert.doesNotThrow(() => assertProductionSecrets({ NODE_ENV: 'development' }));
+
+      // Production rejects every weak case
+      assert.throws(() => assertProductionSecrets({ NODE_ENV: 'production' }));
+      assert.throws(() => assertProductionSecrets({ NODE_ENV: 'production', SESSION_SECRET: strongA }));
+      assert.throws(() => assertProductionSecrets({ NODE_ENV: 'production', SOURCE_TOKEN_SECRET: strongB }));
+      assert.throws(() =>
+        assertProductionSecrets({ NODE_ENV: 'production', SESSION_SECRET: 'too-short', SOURCE_TOKEN_SECRET: strongB })
+      );
+      assert.throws(() =>
+        assertProductionSecrets({
+          NODE_ENV: 'production',
+          SESSION_SECRET: 'a'.repeat(40),
+          SOURCE_TOKEN_SECRET: strongB,
+        })
+      );
+      assert.throws(() =>
+        assertProductionSecrets({
+          NODE_ENV: 'production',
+          SESSION_SECRET: 'please_changeme_1234567890_abcdef_xyz!',
+          SOURCE_TOKEN_SECRET: strongB,
+        })
+      );
+      // Padded low-entropy secret must be rejected by Shannon entropy check (< 3.0 bits/char)
+      assert.throws(() =>
+        assertProductionSecrets({
+          NODE_ENV: 'production',
+          SESSION_SECRET: 'MyApp_Prod_Key_1111111111111111111111111',
+          SOURCE_TOKEN_SECRET: strongB,
+        })
+      );
+      assert.throws(() =>
+        assertProductionSecrets({
+          NODE_ENV: 'production',
+          SESSION_SECRET: strongA,
+          SOURCE_TOKEN_SECRET: strongA,
+        })
+      );
+
+      // Distinct strong secrets pass
+      assert.doesNotThrow(() =>
+        assertProductionSecrets({
+          NODE_ENV: 'production',
+          SESSION_SECRET: strongA,
+          SOURCE_TOKEN_SECRET: strongB,
+        })
+      );
+
+      // Verify server.ts loads dotenv/config BEFORE importing app.ts (so .env secrets apply before module-load checks)
+      const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
+      const dotenvIdx = serverSrc.indexOf("import 'dotenv/config'");
+      const appImportIdx = serverSrc.indexOf("from './src/server/app");
+      assert(dotenvIdx !== -1 && appImportIdx !== -1 && dotenvIdx < appImportIdx, 'Expected dotenv/config import before app import in server.ts');
+
+      // Real subprocess startup in NODE_ENV=production without secrets MUST abort with non-zero exit code
+      const tsxBin = path.resolve(process.cwd(), 'node_modules/.bin/tsx');
+      const sub = spawnSync(tsxBin, ['server.ts'], {
+        env: { ...process.env, NODE_ENV: 'production', SESSION_SECRET: '', SOURCE_TOKEN_SECRET: '' },
+        encoding: 'utf8',
+        timeout: 10_000,
+      });
+      assert.notStrictEqual(sub.status, 0, 'Expected production server to refuse starting without strong secrets');
+      assert(
+        /SESSION_SECRET|MOTAWERI SECURITY/.test(`${sub.stderr}\n${sub.stdout}`),
+        `Expected clear security error, got: ${sub.stderr}`
+      );
+    });
+
+    console.log(`\nALL ${passed.length}/22 PHASE 3 SECURITY & PHASE 2.1 VERIFICATION CHECKS PASSED.`);
   } finally {
     server.close();
     testStore.stopSweeper();
