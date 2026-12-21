@@ -3,11 +3,66 @@ import fs from 'fs';
 import path from 'path';
 import type { TestCheckResult, TestResultReport } from '../src/server/types.ts';
 
+export interface AndroidProjectMetadata {
+  minSdk: number | null;
+  targetSdk: number | null;
+  compileSdk: number | null;
+  applicationId: string | null;
+  versionName: string | null;
+  versionCode: number | null;
+  sourceFile: string | null;
+}
+
 export function fileSha256(filePath: string): string {
   const hash = crypto.createHash('sha256');
   const buf = fs.readFileSync(filePath);
   hash.update(buf);
   return hash.digest('hex');
+}
+
+/**
+ * Extracts actual Android SDK & package metadata from the project's Gradle files.
+ * Never returns hardcoded fallback SDK numbers.
+ */
+export function extractAndroidMetadataFromWorkspace(workspaceDir: string): AndroidProjectMetadata {
+  const candidates = [
+    path.join(workspaceDir, 'app', 'build.gradle.kts'),
+    path.join(workspaceDir, 'app', 'build.gradle'),
+  ];
+  const gradlePath = candidates.find((p) => fs.existsSync(p));
+  if (!gradlePath) {
+    return {
+      minSdk: null,
+      targetSdk: null,
+      compileSdk: null,
+      applicationId: null,
+      versionName: null,
+      versionCode: null,
+      sourceFile: null,
+    };
+  }
+
+  const content = fs.readFileSync(gradlePath, 'utf8');
+  const parseIntMatch = (re: RegExp): number | null => {
+    const m = content.match(re);
+    if (!m) return null;
+    const n = Number(m[1]);
+    return Number.isInteger(n) && n > 0 ? n : null;
+  };
+  const parseStrMatch = (re: RegExp): string | null => {
+    const m = content.match(re);
+    return m?.[1]?.trim() || null;
+  };
+
+  return {
+    minSdk: parseIntMatch(/\bminSdk(?:Version)?\s*(?:=|\s)\s*(\d+)/),
+    targetSdk: parseIntMatch(/\btargetSdk(?:Version)?\s*(?:=|\s)\s*(\d+)/),
+    compileSdk: parseIntMatch(/\bcompileSdk(?:Version)?\s*(?:=|\s)\s*(\d+)/),
+    applicationId: parseStrMatch(/\bapplicationId\s*(?:=|\s)\s*["']([^"']+)["']/),
+    versionName: parseStrMatch(/\bversionName\s*(?:=|\s)\s*["']([^"']+)["']/),
+    versionCode: parseIntMatch(/\bversionCode\s*(?:=|\s)\s*(\d+)/),
+    sourceFile: path.relative(workspaceDir, gradlePath).replace(/\\/g, '/'),
+  };
 }
 
 export function parseAndroidUnitTests(resultsDir: string): {
@@ -80,6 +135,7 @@ export function buildAndroidReport(params: {
   aabPresent: boolean;
   aabSigned: boolean | null;
   signingDetails: string;
+  androidMeta: AndroidProjectMetadata;
   unitTests: { total: number; passed: number; failed: number };
   lintErrors: number;
   lintWarnings: number;
@@ -107,8 +163,8 @@ export function buildAndroidReport(params: {
     lintErrors: params.lintErrors,
     robolectricTestsPassed: params.unitTests.total > 0 ? params.unitTests.failed === 0 : null,
     dexMethodCount: null,
-    targetSdk: 35,
-    minSdk: 24,
+    targetSdk: params.androidMeta.targetSdk,
+    minSdk: params.androidMeta.minSdk,
     apkSigned: params.apkSigned,
     aabSigned: params.aabPresent ? params.aabSigned : null,
     signingDetails: params.signingDetails,

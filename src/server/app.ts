@@ -9,9 +9,11 @@ import { createConfiguredAiProvider } from './aiProvider.ts';
 import { sanitizeIdentifier, sha256Hex } from './security.ts';
 import {
   generateWorkerCredentials,
+  redactSecrets,
   sanitizeArtifactFilename,
   sanitizePublicWorker,
   signSourceDownloadToken,
+  verifyAndroidArtifactSignatureOnServer,
   verifyHashConstantTime,
   verifySourceDownloadToken,
   verifyUploadedArtifactContent,
@@ -174,7 +176,7 @@ function appendBoundedLogs(job: ProjectJob, lines: unknown) {
   if (!Array.isArray(lines) || lines.length === 0) return;
   const cleaned = lines
     .filter((l): l is string => typeof l === 'string' && l.trim().length > 0)
-    .map((l) => l.slice(0, 1000));
+    .map((l) => redactSecrets(l).slice(0, 1000));
   if (cleaned.length === 0) return;
   job.workerLogs = [...(job.workerLogs || []), ...cleaned].slice(-MAX_WORKER_LOGS);
 }
@@ -350,7 +352,7 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
     res: express.Response,
     worker: WorkerRecord,
     jobId: string,
-    opts?: { allowTerminalRead?: boolean }
+    opts?: { allowTerminalRead?: boolean; skipCallbackRecord?: boolean }
   ): ProjectJob | null {
     appStore.recoverExpiredLeases();
     const job = appStore.getJob(jobId);
@@ -373,20 +375,22 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
       return null;
     }
 
-    const callbackId = String(req.header('x-callback-id') || req.body?.callbackId || '').trim();
-    if (callbackId) {
-      if (callbackId.length > 128) {
-        res.status(400).json({ error: 'callbackId is too long' });
-        return null;
-      }
-      job.processedCallbackIds = job.processedCallbackIds || [];
-      if (job.processedCallbackIds.includes(callbackId)) {
-        res.status(409).json({ error: 'Duplicate callbackId rejected (replay protection)', duplicate: true });
-        return null;
-      }
-      job.processedCallbackIds.push(callbackId);
-      if (job.processedCallbackIds.length > MAX_CALLBACK_IDS) {
-        job.processedCallbackIds = job.processedCallbackIds.slice(-MAX_CALLBACK_IDS);
+    if (!opts?.skipCallbackRecord) {
+      const callbackId = String(req.header('x-callback-id') || req.body?.callbackId || '').trim();
+      if (callbackId) {
+        if (callbackId.length > 128) {
+          res.status(400).json({ error: 'callbackId is too long' });
+          return null;
+        }
+        job.processedCallbackIds = job.processedCallbackIds || [];
+        if (job.processedCallbackIds.includes(callbackId)) {
+          res.status(409).json({ error: 'Duplicate callbackId rejected (replay protection)', duplicate: true });
+          return null;
+        }
+        job.processedCallbackIds.push(callbackId);
+        if (job.processedCallbackIds.length > MAX_CALLBACK_IDS) {
+          job.processedCallbackIds = job.processedCallbackIds.slice(-MAX_CALLBACK_IDS);
+        }
       }
     }
 
@@ -436,7 +440,7 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
       status: 'OK',
       platform: 'مُطوّري | MOTAWERI',
       agent: 'بَنْجَر | BANJAR',
-      version: '2.3.0-phase2',
+      version: '2.3.1-phase2.1',
       model: aiStatus.model,
       aiProvider: aiStatus.provider,
       aiConfigured: aiStatus.configured,
@@ -521,6 +525,7 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
       status: 'OK',
       worker: sanitizePublicWorker(worker),
       limits: appStore.buildLimits,
+      heartbeatIntervalSeconds: appStore.getHeartbeatIntervalSeconds(),
       queuedJobsCount,
       serverTime: new Date().toISOString(),
     });
@@ -546,7 +551,48 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
       ok: true,
       worker: sanitizePublicWorker(worker),
       limits: appStore.buildLimits,
+      heartbeatIntervalSeconds: appStore.getHeartbeatIntervalSeconds(),
       serverTime: now,
+    });
+  });
+
+  /**
+   * Dedicated atomic job-lease heartbeat called periodically during long builds.
+   * Rejects with 409 if the lease expired, was revoked, or belongs to another worker.
+   */
+  app.post('/api/worker/jobs/:jobId/heartbeat', (req, res) => {
+    const worker = resolveAuthorizedWorker(req, res);
+    if (!worker) return;
+
+    const leaseId = String(req.header('x-lease-id') || req.body?.leaseId || '').trim();
+    if (!leaseId) {
+      return res.status(400).json({ error: 'X-Lease-Id header or leaseId body field is required' });
+    }
+
+    const renewed = appStore.renewJobLease(req.params.jobId, worker.id, leaseId);
+    if (!renewed.ok || !renewed.job || !renewed.job.lease) {
+      return res.status(409).json({
+        ok: false,
+        leaseLost: true,
+        error: renewed.reason || 'Lease renewal rejected',
+      });
+    }
+
+    const job = renewed.job;
+    const statusRaw = typeof req.body?.status === 'string' ? req.body.status : undefined;
+    if (statusRaw === 'BUILDING' || statusRaw === 'TESTING') {
+      job.status = statusRaw;
+    }
+    appendBoundedLogs(job, req.body?.logs);
+    appStore.save();
+
+    res.json({
+      ok: true,
+      status: job.status,
+      lease: job.lease,
+      limits: appStore.buildLimits,
+      heartbeatIntervalSeconds: appStore.getHeartbeatIntervalSeconds(),
+      serverTime: new Date().toISOString(),
     });
   });
 
@@ -619,6 +665,7 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
       sourceDownloadToken,
       expectedSourceSha256: sourceArtifact.sha256,
       sourceSizeBytes: sourceArtifact.sizeBytes,
+      heartbeatIntervalSeconds: appStore.getHeartbeatIntervalSeconds(),
       limits: appStore.buildLimits,
     });
   });
@@ -705,23 +752,29 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
     }
     appendBoundedLogs(job, req.body?.logs);
 
-    // Extend active lease safely while worker is reporting progress
-    const extendedExpiry = new Date(
-      now.getTime() + Math.max(30, appStore.buildLimits.leaseTimeoutSeconds) * 1000
-    ).toISOString();
-    job.lease.expiresAt = extendedExpiry;
-    job.updatedAt = nowIso;
-    worker.lastSeenAt = nowIso;
-    worker.updatedAt = nowIso;
-    appStore.save();
+    // Atomically extend active lease while worker is reporting progress
+    const renewed = appStore.renewJobLease(job.id, worker.id, job.lease.leaseId);
+    if (!renewed.ok || !renewed.job?.lease) {
+      return res.status(409).json({
+        error: renewed.reason || 'Conflict: unable to extend job lease',
+        leaseLost: true,
+      });
+    }
 
-    res.json({ ok: true, status: job.status, lease: job.lease });
+    res.json({
+      ok: true,
+      status: renewed.job.status,
+      lease: renewed.job.lease,
+      heartbeatIntervalSeconds: appStore.getHeartbeatIntervalSeconds(),
+    });
   });
 
   app.post('/api/worker/jobs/:jobId/artifacts', artifactRawParser, (req, res) => {
     const worker = resolveAuthorizedWorker(req, res);
     if (!worker) return;
-    const job = validateWorkerLeaseAndCallback(req, res, worker, req.params.jobId);
+    const job = validateWorkerLeaseAndCallback(req, res, worker, req.params.jobId, {
+      skipCallbackRecord: true,
+    });
     if (!job) return;
 
     const kindRaw = String(req.header('x-artifact-kind') || '').trim().toUpperCase();
@@ -731,6 +784,11 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
       });
     }
     const kind = kindRaw as ArtifactKind;
+
+    const callbackId = String(req.header('x-callback-id') || req.body?.callbackId || '').trim();
+    if (callbackId && callbackId.length > 128) {
+      return res.status(400).json({ error: 'callbackId is too long' });
+    }
 
     const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
     const maxBytes = appStore.buildLimits.maxArtifactSizeMb * 1024 * 1024;
@@ -744,12 +802,26 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
     }
 
     const expectedSha = String(req.header('x-artifact-sha256') || '').trim().toLowerCase();
-    const computedSha = sha256Hex(buffer);
-    if (expectedSha && (!/^[a-f0-9]{64}$/.test(expectedSha) || expectedSha !== computedSha)) {
+    const requestSha = sha256Hex(buffer);
+
+    // Idempotent retry handling: if the exact same callbackId already uploaded the exact same artifact bytes,
+    // return 200 with the existing record instead of duplicating files or failing the retry.
+    if (callbackId && (job.processedCallbackIds || []).includes(callbackId)) {
+      const existing = job.artifacts?.find((a) => a.kind === kind && a.sha256 === requestSha);
+      if (existing && resolveContainedFile(appStore.artifactsRoot, existing.storagePath)) {
+        return res.status(200).json({ ok: true, artifact: existing, idempotent: true });
+      }
+      return res.status(409).json({
+        error: 'Duplicate callbackId rejected (replay protection)',
+        duplicate: true,
+      });
+    }
+
+    if (expectedSha && (!/^[a-f0-9]{64}$/.test(expectedSha) || expectedSha !== requestSha)) {
       return res.status(422).json({
         error: 'Artifact SHA-256 verification failed on server',
         expectedSha256: expectedSha,
-        actualSha256: computedSha,
+        actualSha256: requestSha,
       });
     }
 
@@ -778,7 +850,21 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
     const tmpPath = `${finalPath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
     fs.writeFileSync(tmpPath, buffer);
 
-    const validation = verifyUploadedArtifactContent(kind, tmpPath, buffer);
+    // Re-read bytes from disk and re-compute SHA-256 after persisting to temp file
+    const diskBuffer = fs.readFileSync(tmpPath);
+    const computedSha = sha256Hex(diskBuffer);
+    if (computedSha !== requestSha || (expectedSha && expectedSha !== computedSha)) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {}
+      return res.status(422).json({
+        error: 'On-disk artifact SHA-256 verification failed after write',
+        expectedSha256: expectedSha || requestSha,
+        actualSha256: computedSha,
+      });
+    }
+
+    const validation = verifyUploadedArtifactContent(kind, tmpPath, diskBuffer);
     if (!validation.valid) {
       try {
         fs.unlinkSync(tmpPath);
@@ -789,17 +875,46 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
       });
     }
 
+    const signingDetailsRaw = redactSecrets(
+      String(req.header('x-artifact-signing-details') || '').trim()
+    ).slice(0, 300);
+    const claimedSigned = String(req.header('x-artifact-signed') || '').trim().toLowerCase() === 'true';
+
+    let verifiedSigned: boolean | undefined;
+    let effectiveSigningDetails = signingDetailsRaw || undefined;
+    let effectiveVerifiedBy = validation.verifiedBy;
+
+    if (kind === 'APK' || kind === 'AAB') {
+      const serverSig = verifyAndroidArtifactSignatureOnServer(kind, tmpPath);
+      if (serverSig.toolAvailable && serverSig.verified !== null) {
+        // Server tool is authoritative whenever installed on host
+        verifiedSigned = serverSig.verified;
+        effectiveVerifiedBy = `${validation.verifiedBy}+${serverSig.tool}`;
+        effectiveSigningDetails = serverSig.details.slice(0, 300);
+      } else {
+        // Server lacks apksigner/jarsigner: NEVER mark AAB signed without explicit verified signing details
+        verifiedSigned =
+          kind === 'AAB'
+            ? claimedSigned &&
+              /signed|jarsigner|apksigner|verified/i.test(signingDetailsRaw) &&
+              !/unsigned/i.test(signingDetailsRaw)
+            : claimedSigned && !/unsigned/i.test(signingDetailsRaw);
+        effectiveSigningDetails = [signingDetailsRaw, serverSig.details]
+          .filter(Boolean)
+          .join(' | ')
+          .slice(0, 300);
+      }
+    }
+
     fs.renameSync(tmpPath, finalPath);
 
-    const signingDetailsRaw = String(req.header('x-artifact-signing-details') || '').trim().slice(0, 300);
-    const claimedSigned = String(req.header('x-artifact-signed') || '').trim().toLowerCase() === 'true';
-    // Never mark an AAB signed unless explicit release signature verification details are provided
-    const verifiedSigned =
-      kind === 'AAB'
-        ? claimedSigned && /signed|jarsigner|apksigner|verified/i.test(signingDetailsRaw) && !/unsigned/i.test(signingDetailsRaw)
-        : kind === 'APK'
-          ? claimedSigned
-          : undefined;
+    if (callbackId) {
+      job.processedCallbackIds = job.processedCallbackIds || [];
+      job.processedCallbackIds.push(callbackId);
+      if (job.processedCallbackIds.length > MAX_CALLBACK_IDS) {
+        job.processedCallbackIds = job.processedCallbackIds.slice(-MAX_CALLBACK_IDS);
+      }
+    }
 
     const slug = ARTIFACT_KIND_TO_SLUG[kind];
     const downloadUrl = `/api/agent/jobs/${job.id}/artifacts/${slug}`;
@@ -809,13 +924,13 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
       fileName,
       storagePath: finalPath,
       downloadUrl,
-      sizeBytes: buffer.length,
-      sizeMb: Number((buffer.length / (1024 * 1024)).toFixed(3)),
+      sizeBytes: diskBuffer.length,
+      sizeMb: Number((diskBuffer.length / (1024 * 1024)).toFixed(3)),
       sha256: computedSha,
       createdAt: now,
-      verifiedBy: validation.verifiedBy,
+      verifiedBy: effectiveVerifiedBy,
       signed: verifiedSigned,
-      signingDetails: signingDetailsRaw || undefined,
+      signingDetails: effectiveSigningDetails,
     };
 
     job.artifacts = (job.artifacts || []).filter((a) => a.kind !== kind);
@@ -854,9 +969,20 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
     const platform = job.spec?.targetPlatform || 'WEBSITE';
     const requiredKind: ArtifactKind = platform === 'ANDROID' ? 'APK' : 'WEBSITE_DIST';
     const primaryArtifact = job.artifacts?.find((a) => a.kind === requiredKind);
-    if (!primaryArtifact || !resolveContainedFile(appStore.artifactsRoot, primaryArtifact.storagePath)) {
+    const resolvedPrimaryPath = primaryArtifact
+      ? resolveContainedFile(appStore.artifactsRoot, primaryArtifact.storagePath)
+      : null;
+    if (!primaryArtifact || !resolvedPrimaryPath) {
       return res.status(400).json({
         error: `Cannot mark COMPLETED without an uploaded and verified ${requiredKind} artifact on server storage.`,
+      });
+    }
+
+    // Re-verify actual primary artifact bytes on disk before allowing COMPLETED
+    const actualDiskSha = sha256Hex(fs.readFileSync(resolvedPrimaryPath));
+    if (actualDiskSha !== primaryArtifact.sha256) {
+      return res.status(422).json({
+        error: 'Cannot mark COMPLETED: on-disk primary artifact SHA-256 no longer matches verified record.',
       });
     }
 
@@ -900,9 +1026,9 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
       dexMethodCount:
         typeof incomingReport.dexMethodCount === 'number' ? incomingReport.dexMethodCount : null,
       targetSdk:
-        typeof incomingReport.targetSdk === 'number' ? incomingReport.targetSdk : job.spec?.targetSdkLevel || null,
+        typeof incomingReport.targetSdk === 'number' ? incomingReport.targetSdk : null,
       minSdk:
-        typeof incomingReport.minSdk === 'number' ? incomingReport.minSdk : job.spec?.minSdkLevel || null,
+        typeof incomingReport.minSdk === 'number' ? incomingReport.minSdk : null,
       apkSigned: platform === 'ANDROID' ? Boolean(primaryArtifact.signed) : null,
       aabSigned: aabExists ? Boolean(aabArtifact?.signed) : null,
       signingDetails:
@@ -918,7 +1044,7 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
         'Release builds require an owner-held Android signing keystore before Play Store distribution.',
       checks: Array.isArray(incomingReport.checks) ? incomingReport.checks.slice(0, 50) : [],
       detailedLogs: Array.isArray(incomingReport.detailedLogs)
-        ? incomingReport.detailedLogs.map((l) => String(l).slice(0, 1000)).slice(-200)
+        ? incomingReport.detailedLogs.map((l) => redactSecrets(String(l)).slice(0, 1000)).slice(-200)
         : [],
       executedAt: now,
     };
@@ -1015,7 +1141,7 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
     const now = new Date().toISOString();
     const errorMsg =
       typeof req.body?.error === 'string' && req.body.error.trim()
-        ? req.body.error.trim().slice(0, 1500)
+        ? redactSecrets(req.body.error.trim()).slice(0, 1500)
         : 'Isolated build worker reported build failure.';
     const retryable = Boolean(req.body?.retryable);
     appendBoundedLogs(job, req.body?.logs);
@@ -1180,6 +1306,40 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
     appStore.quotas.storage.maxMb = appStore.buildLimits.maxStorageMb;
     appStore.save();
     res.json({ ok: true, limits: appStore.buildLimits });
+  });
+
+  // Owner-only direct download of the unmodified Phase 2 export deliverables
+  const PHASE2_EXPORT_DIR = path.resolve(
+    process.cwd(),
+    '.aistudio',
+    'artifacts',
+    'brain',
+    'c0a0b4f1-7afd-4a27-bb1a-a3bdf405dcc9'
+  );
+  const PHASE2_EXPORT_ALLOWLIST: Record<string, string> = {
+    'motaweri-phase2-export.zip': 'application/zip',
+    'motaweri-phase2-from-baseline.diff': 'text/plain; charset=utf-8',
+    'motaweri-phase2-manifest.md': 'text/markdown; charset=utf-8',
+  };
+
+  app.get('/api/owner/exports/:filename', (req, res) => {
+    if (!resolveOwner(req, res)) return;
+    const requested = String(req.params.filename || '').trim();
+    const mime = PHASE2_EXPORT_ALLOWLIST[requested];
+    if (!mime) {
+      return res.status(404).json({ error: 'Export file not found' });
+    }
+    const resolvedPath = resolveContainedFile(PHASE2_EXPORT_DIR, path.join(PHASE2_EXPORT_DIR, requested));
+    if (!resolvedPath) {
+      return res.status(404).json({ error: 'Export file is unavailable on server disk' });
+    }
+    const fileBuf = fs.readFileSync(resolvedPath);
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Content-Disposition', `attachment; filename="${requested}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Artifact-SHA256', sha256Hex(fileBuf));
+    res.setHeader('X-Artifact-Size', String(fileBuf.length));
+    return res.sendFile(resolvedPath);
   });
 
   // -------------------------------------------------------------

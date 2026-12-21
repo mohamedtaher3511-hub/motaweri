@@ -208,8 +208,180 @@ export interface ArtifactValidationResult {
   verifiedBy: string;
 }
 
+export interface ServerSignatureVerificationResult {
+  toolAvailable: boolean;
+  tool: 'apksigner' | 'jarsigner' | null;
+  verified: boolean | null;
+  details: string;
+}
+
+const SERVER_SECRET_PATTERNS: RegExp[] = [
+  /AIza[0-9A-Za-z_-]{20,}/g,
+  /mwk_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{12,}/g,
+  /ghp_[A-Za-z0-9]{20,}/g,
+  /github_pat_[A-Za-z0-9_]{20,}/g,
+  /sk-[A-Za-z0-9_-]{20,}/g,
+  /Bearer\s+[A-Za-z0-9._~+/=-]{16,}/gi,
+  /((?:GEMINI_API_KEY|MOTAWERI_(?:BUILD_)?WORKER_TOKEN|SOURCE_TOKEN_SECRET|SESSION_SECRET|OWNER_ACCESS_CODE|KEYSTORE_PASSWORD|KEY_PASSWORD|ANDROID_KEYSTORE_PASS)\s*[:=]\s*)([^\s"']+)/gi,
+];
+
+export function redactSecrets(input: string): string {
+  let out = input;
+  for (const pat of SERVER_SECRET_PATTERNS) {
+    out = out.replace(pat, (...args) => {
+      if (args.length >= 3 && typeof args[1] === 'string' && args[1].includes('=') || (typeof args[1] === 'string' && args[1].includes(':'))) {
+        return `${args[1]}[REDACTED]`;
+      }
+      return '[REDACTED]';
+    });
+  }
+  return out;
+}
+
+function commandExists(cmd: string): boolean {
+  const res = spawnSync('which', [cmd], { encoding: 'utf8', timeout: 5000 });
+  return res.status === 0 && Boolean(res.stdout?.trim());
+}
+
 /**
- * Validates uploaded artifact content bytes strictly by kind (magic bytes, structure, JSON schema).
+ * Verifies APK/AAB ZIP integrity (CRC via testzip), entry path safety,
+ * uncompressed size limit, and mandatory Android package entries.
+ */
+export function verifyAndroidPackageZip(
+  kind: 'APK' | 'AAB',
+  filePath: string,
+  maxUncompressedBytes: number = 250 * 1024 * 1024
+): ArtifactValidationResult {
+  if (!fs.existsSync(filePath)) {
+    return { valid: false, error: `${kind} file does not exist on disk`, verifiedBy: 'zip_integrity' };
+  }
+
+  const pyScript = `
+import json, sys, zipfile
+path, kind, max_bytes = sys.argv[1], sys.argv[2], int(sys.argv[3])
+try:
+    with zipfile.ZipFile(path, 'r') as zf:
+        infos = zf.infolist()
+        if not infos:
+            print(json.dumps({"valid": False, "error": f"{kind} archive is empty"}))
+            sys.exit(0)
+        names = set()
+        total = 0
+        for info in infos:
+            name = info.filename
+            if name.startswith('/') or '\\\\' in name or '..' in name.split('/'):
+                print(json.dumps({"valid": False, "error": f"Blocked unsafe ZIP entry path: {name}"}))
+                sys.exit(0)
+            total += info.file_size
+            if total > max_bytes:
+                print(json.dumps({"valid": False, "error": f"{kind} uncompressed size exceeds limit ({max_bytes} bytes)"}))
+                sys.exit(0)
+            names.add(name)
+        corrupt = zf.testzip()
+        if corrupt is not None:
+            print(json.dumps({"valid": False, "error": f"Corrupted ZIP entry CRC: {corrupt}"}))
+            sys.exit(0)
+        if kind == 'APK':
+            if 'AndroidManifest.xml' not in names:
+                print(json.dumps({"valid": False, "error": "APK is missing required AndroidManifest.xml"}))
+                sys.exit(0)
+        elif kind == 'AAB':
+            if 'BundleConfig.pb' not in names and 'base/manifest/AndroidManifest.xml' not in names:
+                print(json.dumps({"valid": False, "error": "AAB is missing required BundleConfig.pb / base/manifest/AndroidManifest.xml"}))
+                sys.exit(0)
+        print(json.dumps({"valid": True, "entries": len(infos)}))
+except zipfile.BadZipFile as e:
+    print(json.dumps({"valid": False, "error": f"Invalid or truncated ZIP archive: {e}"}))
+except Exception as e:
+    print(json.dumps({"valid": False, "error": str(e)}))
+`;
+
+  const res = spawnSync('python3', ['-c', pyScript, filePath, kind, String(maxUncompressedBytes)], {
+    timeout: 30000,
+    encoding: 'utf8',
+  });
+
+  if (res.status !== 0 || !res.stdout) {
+    return {
+      valid: false,
+      error: res.stderr?.trim() || `${kind} ZIP integrity verification failed`,
+      verifiedBy: 'zip_integrity',
+    };
+  }
+
+  try {
+    const parsed = JSON.parse(res.stdout.trim());
+    if (!parsed.valid) {
+      return {
+        valid: false,
+        error: parsed.error || `Invalid ${kind} structure`,
+        verifiedBy: kind === 'APK' ? 'zip_integrity+apk_manifest' : 'zip_integrity+aab_structure',
+      };
+    }
+    return {
+      valid: true,
+      verifiedBy: kind === 'APK' ? 'sha256+zip_integrity+apk_manifest' : 'sha256+zip_integrity+aab_structure',
+    };
+  } catch {
+    return {
+      valid: false,
+      error: `Failed to parse ${kind} ZIP verification result`,
+      verifiedBy: 'zip_integrity',
+    };
+  }
+}
+
+/**
+ * Verifies Android APK/AAB signature on the server using official Android/JDK tools
+ * when installed on the host. Reports honestly when tools are absent.
+ */
+export function verifyAndroidArtifactSignatureOnServer(
+  kind: 'APK' | 'AAB',
+  filePath: string
+): ServerSignatureVerificationResult {
+  if (kind === 'APK' && commandExists('apksigner')) {
+    const res = spawnSync('apksigner', ['verify', '--verbose', filePath], {
+      encoding: 'utf8',
+      timeout: 30000,
+    });
+    const out = redactSecrets(`${res.stdout || ''}\n${res.stderr || ''}`.trim()).slice(0, 260);
+    return {
+      toolAvailable: true,
+      tool: 'apksigner',
+      verified: res.status === 0,
+      details: res.status === 0 ? `apksigner verified: ${out || 'OK'}` : `apksigner failed: ${out || 'unsigned or invalid signature'}`,
+    };
+  }
+
+  if (commandExists('jarsigner')) {
+    const res = spawnSync('jarsigner', ['-verify', filePath], {
+      encoding: 'utf8',
+      timeout: 30000,
+    });
+    const combined = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
+    const isVerified = res.status === 0 && /jar verified/i.test(combined) && !/unsigned/i.test(combined);
+    const out = redactSecrets(combined).slice(0, 260);
+    return {
+      toolAvailable: true,
+      tool: 'jarsigner',
+      verified: isVerified,
+      details: isVerified ? `jarsigner verified: ${out}` : `jarsigner reports unsigned or invalid: ${out || 'no signature'}`,
+    };
+  }
+
+  return {
+    toolAvailable: false,
+    tool: null,
+    verified: null,
+    details:
+      kind === 'APK'
+        ? 'Server lacks apksigner/jarsigner; signature not independently re-verified on server.'
+        : 'Server lacks jarsigner; AAB signature not independently re-verified on server.',
+  };
+}
+
+/**
+ * Validates uploaded artifact content bytes strictly by kind (magic bytes, CRC/structure, JSON schema).
  */
 export function verifyUploadedArtifactContent(
   kind: ArtifactKind,
@@ -221,7 +393,6 @@ export function verifyUploadedArtifactContent(
   }
 
   if (kind === 'APK' || kind === 'AAB') {
-    // APK and AAB are ZIP containers starting with PK\x03\x04
     const isZip =
       buffer.length >= 4 &&
       buffer[0] === 0x50 &&
@@ -231,7 +402,7 @@ export function verifyUploadedArtifactContent(
     if (!isZip) {
       return { valid: false, error: `${kind} artifact is not a valid ZIP/Android package`, verifiedBy: 'magic_bytes' };
     }
-    return { valid: true, verifiedBy: 'sha256+zip_magic' };
+    return verifyAndroidPackageZip(kind, filePath);
   }
 
   if (kind === 'WEBSITE_DIST' || kind === 'SOURCE_ARCHIVE') {

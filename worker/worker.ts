@@ -1,15 +1,22 @@
 import fs from 'fs';
 import path from 'path';
 import type { TestCheckResult } from '../src/server/types.ts';
-import { loadWorkerConfig, type WorkerConfig } from './config.ts';
+import { loadWorkerConfig, reconcileConfigWithLimits, type WorkerConfig } from './config.ts';
 import { WorkerApiClient, type ClaimedJobResponse } from './client.ts';
 import {
   buildDockerRunArgs,
   detectDockerCapabilities,
+  redactSecrets,
   runContainerWithTimeout,
   safeExtractTarGz,
 } from './dockerRunner.ts';
-import { buildAndroidReport, buildWebsiteReport, fileSha256, parseAndroidUnitTests } from './report.ts';
+import {
+  buildAndroidReport,
+  buildWebsiteReport,
+  extractAndroidMetadataFromWorkspace,
+  fileSha256,
+  parseAndroidUnitTests,
+} from './report.ts';
 
 function cleanupDir(dirPath: string) {
   try {
@@ -17,17 +24,105 @@ function cleanupDir(dirPath: string) {
   } catch {}
 }
 
-async function processJob(config: WorkerConfig, client: WorkerApiClient, job: ClaimedJobResponse) {
+/**
+ * Periodically renews the active job lease while long dependency-prep / Docker builds run.
+ * If the server reports the lease was lost/revoked (409/403/404), it aborts the active build.
+ */
+export class LeaseHeartbeatLoop {
+  private timer?: ReturnType<typeof setInterval>;
+  private inFlight = false;
+  private stopped = false;
+  private consecutiveNetworkFailures = 0;
+
+  constructor(
+    private readonly client: WorkerApiClient,
+    private readonly jobId: string,
+    private readonly leaseId: string,
+    private readonly intervalMs: number,
+    private readonly onLeaseLost: (reason: string) => void
+  ) {}
+
+  start() {
+    if (this.timer) return;
+    this.timer = setInterval(() => {
+      void this.tick();
+    }, this.intervalMs);
+    this.timer.unref?.();
+  }
+
+  async tick(): Promise<boolean> {
+    if (this.stopped || this.inFlight) return true;
+    this.inFlight = true;
+    try {
+      const res = await this.client.renewJobLease(this.jobId, this.leaseId);
+      if (res.leaseLost) {
+        this.stop();
+        this.onLeaseLost(res.error || `Server rejected lease renewal (${res.status})`);
+        return false;
+      }
+      if (res.ok) {
+        this.consecutiveNetworkFailures = 0;
+        return true;
+      }
+      this.consecutiveNetworkFailures++;
+      return false;
+    } finally {
+      this.inFlight = false;
+    }
+  }
+
+  getNetworkFailures(): number {
+    return this.consecutiveNetworkFailures;
+  }
+
+  stop() {
+    this.stopped = true;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+  }
+}
+
+async function processJob(
+  config: WorkerConfig,
+  client: WorkerApiClient,
+  job: ClaimedJobResponse,
+  externalAbort?: AbortSignal
+) {
   const safeJobDir = path.join(config.workDir, `${job.jobId}-${Date.now()}`);
   const archivePath = path.join(safeJobDir, 'source.tar.gz');
   const workspaceDir = path.join(safeJobDir, 'workspace');
+  const depsCacheDir = path.join(safeJobDir, 'deps-cache');
   const outDir = path.join(safeJobDir, 'out');
-  const containerName = `motaweri-${job.jobId.replace(/[^a-zA-Z0-9_-]/g, '')}-${Date.now().toString(36)}`;
+  const baseContainerName = `motaweri-${job.jobId.replace(/[^a-zA-Z0-9_-]/g, '')}-${Date.now().toString(36)}`;
   const allLogs: string[] = [];
 
   fs.mkdirSync(workspaceDir, { recursive: true });
+  fs.mkdirSync(path.join(depsCacheDir, 'npm'), { recursive: true });
+  fs.mkdirSync(path.join(depsCacheDir, 'gradle'), { recursive: true });
   fs.mkdirSync(outDir, { recursive: true });
-  const timeoutSec = Math.min(config.buildTimeoutSeconds, job.limits?.buildTimeoutSeconds || config.buildTimeoutSeconds);
+
+  const timing = reconcileConfigWithLimits(config, job.limits);
+  const jobAbort = new AbortController();
+  let leaseLostReason: string | null = null;
+
+  const onExternalAbort = () => {
+    jobAbort.abort();
+  };
+  externalAbort?.addEventListener('abort', onExternalAbort, { once: true });
+
+  const heartbeatLoop = new LeaseHeartbeatLoop(
+    client,
+    job.jobId,
+    job.lease.leaseId,
+    timing.heartbeatIntervalMs,
+    (reason) => {
+      leaseLostReason = reason;
+      jobAbort.abort();
+    }
+  );
+  heartbeatLoop.start();
 
   try {
     await client.reportProgress(
@@ -58,20 +153,51 @@ async function processJob(config: WorkerConfig, client: WorkerApiClient, job: Cl
     allLogs.push('[worker] Source archive extracted safely inside isolated job directory.');
 
     if (job.platform === 'ANDROID') {
-      await runAndroidBuild(config, client, job, containerName, workspaceDir, outDir, timeoutSec, sourceSizeMb, allLogs);
+      await runAndroidBuild(
+        config,
+        client,
+        job,
+        baseContainerName,
+        workspaceDir,
+        depsCacheDir,
+        outDir,
+        timing.depsTimeoutSeconds,
+        timing.buildTimeoutSeconds,
+        sourceSizeMb,
+        allLogs,
+        jobAbort.signal
+      );
     } else {
-      await runWebsiteBuild(config, client, job, containerName, workspaceDir, outDir, timeoutSec, sourceSizeMb, allLogs);
+      await runWebsiteBuild(
+        config,
+        client,
+        job,
+        baseContainerName,
+        workspaceDir,
+        depsCacheDir,
+        outDir,
+        timing.depsTimeoutSeconds,
+        timing.buildTimeoutSeconds,
+        sourceSizeMb,
+        allLogs,
+        jobAbort.signal
+      );
     }
   } catch (err: any) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = redactSecrets(leaseLostReason || (err instanceof Error ? err.message : String(err)));
     allLogs.push(`[worker] ERROR: ${message}`);
-    const retryable = /timeout|network|ECONNRESET|temporarily/i.test(message);
-    try {
-      await client.failJob(job.jobId, job.lease.leaseId, message, retryable, allLogs);
-    } catch (reportErr) {
-      console.error(`[MOTAWERI Worker] Failed to notify server of job failure:`, reportErr);
+    // Do not try to fail a job whose lease was already lost/revoked
+    if (!leaseLostReason) {
+      const retryable = /timeout|network|ECONNRESET|temporarily|aborted/i.test(message);
+      try {
+        await client.failJob(job.jobId, job.lease.leaseId, message, retryable, allLogs);
+      } catch (reportErr) {
+        console.error(`[MOTAWERI Worker] Failed to notify server of job failure:`, reportErr);
+      }
     }
   } finally {
+    heartbeatLoop.stop();
+    externalAbort?.removeEventListener('abort', onExternalAbort);
     cleanupDir(safeJobDir);
   }
 }
@@ -80,25 +206,78 @@ async function runAndroidBuild(
   config: WorkerConfig,
   client: WorkerApiClient,
   job: ClaimedJobResponse,
-  containerName: string,
+  baseContainerName: string,
   workspaceDir: string,
+  depsCacheDir: string,
   outDir: string,
-  timeoutSec: number,
+  depsTimeoutSec: number,
+  buildTimeoutSec: number,
   sourceSizeMb: number,
-  allLogs: string[]
+  allLogs: string[],
+  abortSignal: AbortSignal
 ) {
+  const androidMeta = extractAndroidMetadataFromWorkspace(workspaceDir);
+  allLogs.push(
+    `[worker] Android metadata (${androidMeta.sourceFile || 'not found'}): minSdk=${androidMeta.minSdk ?? 'unknown'}, targetSdk=${androidMeta.targetSdk ?? 'unknown'}`
+  );
+
+  // Stage 1: Dependency preparation (bounded network only for resolving Gradle dependencies)
   await client.reportProgress(
     job.jobId,
     job.lease.leaseId,
     'BUILDING',
-    `Running isolated Android Docker build (${config.androidImage})...`,
-    allLogs,
-    86
+    `Stage 1/2: Preparing Gradle dependencies (network=${config.dockerDepsNetwork})...`,
+    allLogs.slice(-20),
+    84
   );
 
-  const script = `
+  const depsScript = `
 set -euo pipefail
-gradle --no-daemon --offline testDebugUnitTest lintDebug assembleDebug || gradle --no-daemon testDebugUnitTest lintDebug assembleDebug
+gradle --no-daemon --refresh-dependencies dependencies > /dev/null
+echo "[stage1] Gradle dependencies prepared in /deps-cache/gradle"
+`.trim();
+
+  const depsContainerName = `${baseContainerName}-deps`;
+  const depsArgs = buildDockerRunArgs({
+    containerName: depsContainerName,
+    image: config.androidImage,
+    phase: 'deps',
+    workspaceDir,
+    outDir,
+    depsCacheDir,
+    command: ['bash', '-lc', depsScript],
+    networkMode: config.dockerDepsNetwork,
+    cpus: config.dockerCpus,
+    memory: config.dockerMemory,
+    pidsLimit: config.dockerPids,
+    extraEnv: { JOB_ID: job.jobId, CI: 'true' },
+  });
+
+  const depsResult = await runContainerWithTimeout(depsArgs, depsContainerName, depsTimeoutSec, abortSignal);
+  allLogs.push(...depsResult.logs);
+  if (depsResult.aborted) {
+    throw new Error('Android dependency preparation aborted');
+  }
+  if (depsResult.timedOut) {
+    throw new Error(`Android dependency preparation timed out after ${depsTimeoutSec}s`);
+  }
+  if (depsResult.exitCode !== 0) {
+    throw new Error(`Android dependency preparation failed (exit ${depsResult.exitCode}); aborting build honestly.`);
+  }
+
+  // Stage 2: Strictly offline compilation, tests, lint, APK/AAB packaging (network=none ALWAYS)
+  await client.reportProgress(
+    job.jobId,
+    job.lease.leaseId,
+    'BUILDING',
+    `Stage 2/2: Running strictly offline Android build (${config.androidImage}, network=none)...`,
+    allLogs.slice(-20),
+    88
+  );
+
+  const buildScript = `
+set -euo pipefail
+gradle --no-daemon --offline testDebugUnitTest lintDebug assembleDebug
 APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
 if [ ! -f "$APK_SRC" ]; then
   echo "ERROR: APK output missing"
@@ -107,7 +286,7 @@ fi
 cp "$APK_SRC" /out/app-debug.apk
 apksigner verify --verbose /out/app-debug.apk > /out/apksigner.txt 2>&1 && echo "SIGNED" > /out/apk-signing.status || echo "UNSIGNED" > /out/apk-signing.status
 if [ "$BUILD_AAB" = "true" ]; then
-  gradle --no-daemon bundleRelease
+  gradle --no-daemon --offline bundleRelease
   AAB_SRC="app/build/outputs/bundle/release/app-release.aab"
   if [ -f "$AAB_SRC" ]; then
     cp "$AAB_SRC" /out/app-release.aab
@@ -126,23 +305,29 @@ if [ -f "app/build/reports/lint-results-debug.xml" ]; then
 fi
 `.trim();
 
-  const args = buildDockerRunArgs({
-    containerName,
+  const buildContainerName = `${baseContainerName}-build`;
+  const buildArgs = buildDockerRunArgs({
+    containerName: buildContainerName,
     image: config.androidImage,
+    phase: 'build',
     workspaceDir,
     outDir,
-    command: ['bash', '-lc', script],
-    networkMode: config.dockerNetwork,
+    depsCacheDir,
+    command: ['bash', '-lc', buildScript],
+    networkMode: 'none',
     cpus: config.dockerCpus,
     memory: config.dockerMemory,
     pidsLimit: config.dockerPids,
     extraEnv: { BUILD_AAB: String(job.buildAab), JOB_ID: job.jobId, CI: 'true' },
   });
 
-  const result = await runContainerWithTimeout(args, containerName, timeoutSec);
+  const result = await runContainerWithTimeout(buildArgs, buildContainerName, buildTimeoutSec, abortSignal);
   allLogs.push(...result.logs);
+  if (result.aborted) {
+    throw new Error('Android Docker build aborted');
+  }
   if (result.timedOut) {
-    throw new Error(`Android Docker build timed out after ${timeoutSec}s`);
+    throw new Error(`Android Docker build timed out after ${buildTimeoutSec}s`);
   }
   if (result.exitCode !== 0) {
     throw new Error(`Android Docker build failed with exit code ${result.exitCode}`);
@@ -158,7 +343,7 @@ fi
     : 'UNSIGNED';
   const apkSigned = apkSignStatus === 'SIGNED';
   const signingDetails = apkSigned
-    ? 'APK verified via apksigner (debug signing key).'
+    ? 'APK verified via apksigner inside isolated builder (debug signing key).'
     : 'APK signature verification failed or unsigned.';
 
   await client.reportProgress(
@@ -189,10 +374,9 @@ fi
     const rawAabSign = fs.existsSync(path.join(outDir, 'aab-signing.status'))
       ? fs.readFileSync(path.join(outDir, 'aab-signing.status'), 'utf8').trim()
       : 'UNSIGNED';
-    // Never claim an unsigned AAB is signed
     aabSigned = rawAabSign === 'SIGNED';
     aabSigningDetails = aabSigned
-      ? 'AAB signature verified via jarsigner.'
+      ? 'AAB signature verified via jarsigner inside isolated builder.'
       : 'AAB built unsigned (owner release keystore required before Play Store upload).';
     const aabSha = fileSha256(aabPath);
     await client.uploadArtifact(
@@ -208,7 +392,8 @@ fi
 
   const unitTests = parseAndroidUnitTests(path.join(outDir, 'test-results'));
   const checks: TestCheckResult[] = [
-    { name: 'Docker Isolated Gradle Build', category: 'build', passed: true, detail: `Exit code 0 in ${config.androidImage}` },
+    { name: 'Stage 1 Gradle Dependency Prep', category: 'build', passed: true, detail: `network=${config.dockerDepsNetwork}` },
+    { name: 'Stage 2 Offline Gradle Build', category: 'build', passed: true, detail: `Exit 0 in ${config.androidImage} (network=none)` },
     { name: 'Debug APK Artifact Produced', category: 'build', passed: true, detail: `SHA-256 ${apkSha.slice(0, 16)}...` },
     { name: 'apksigner Verification', category: 'signing', passed: apkSigned, detail: signingDetails },
   ];
@@ -229,6 +414,7 @@ fi
     aabPresent,
     aabSigned,
     signingDetails: aabPresent ? `${signingDetails} | ${aabSigningDetails}` : signingDetails,
+    androidMeta,
     unitTests,
     lintErrors: 0,
     lintWarnings: 0,
@@ -254,29 +440,76 @@ async function runWebsiteBuild(
   config: WorkerConfig,
   client: WorkerApiClient,
   job: ClaimedJobResponse,
-  containerName: string,
+  baseContainerName: string,
   workspaceDir: string,
+  depsCacheDir: string,
   outDir: string,
-  timeoutSec: number,
+  depsTimeoutSec: number,
+  buildTimeoutSec: number,
   sourceSizeMb: number,
-  allLogs: string[]
+  allLogs: string[],
+  abortSignal: AbortSignal
 ) {
+  // Stage 1: Dependency preparation with --ignore-scripts (bounded network ONLY for fetching packages)
   await client.reportProgress(
     job.jobId,
     job.lease.leaseId,
     'BUILDING',
-    `Running isolated Website Docker build (${config.websiteImage})...`,
-    allLogs,
-    86
+    `Stage 1/2: Installing npm dependencies (--ignore-scripts, network=${config.dockerDepsNetwork})...`,
+    allLogs.slice(-20),
+    84
   );
 
-  const script = `
+  const depsScript = `
 set -euo pipefail
 if [ -f package-lock.json ]; then
-  npm ci --no-audit --no-fund
+  npm ci --ignore-scripts --no-audit --no-fund
 else
-  npm install --no-audit --no-fund
+  npm install --ignore-scripts --no-audit --no-fund
 fi
+echo "[stage1] npm dependencies prepared with lifecycle scripts disabled"
+`.trim();
+
+  const depsContainerName = `${baseContainerName}-deps`;
+  const depsArgs = buildDockerRunArgs({
+    containerName: depsContainerName,
+    image: config.websiteImage,
+    phase: 'deps',
+    workspaceDir,
+    outDir,
+    depsCacheDir,
+    command: ['bash', '-lc', depsScript],
+    networkMode: config.dockerDepsNetwork,
+    cpus: config.dockerCpus,
+    memory: config.dockerMemory,
+    pidsLimit: config.dockerPids,
+    extraEnv: { JOB_ID: job.jobId, CI: 'true' },
+  });
+
+  const depsResult = await runContainerWithTimeout(depsArgs, depsContainerName, depsTimeoutSec, abortSignal);
+  allLogs.push(...depsResult.logs);
+  if (depsResult.aborted) {
+    throw new Error('Website dependency preparation aborted');
+  }
+  if (depsResult.timedOut) {
+    throw new Error(`Website dependency preparation timed out after ${depsTimeoutSec}s`);
+  }
+  if (depsResult.exitCode !== 0) {
+    throw new Error(`Website dependency installation failed (exit ${depsResult.exitCode}); aborting build honestly.`);
+  }
+
+  // Stage 2: Strictly offline lint, build, and archive (network=none ALWAYS)
+  await client.reportProgress(
+    job.jobId,
+    job.lease.leaseId,
+    'BUILDING',
+    `Stage 2/2: Running strictly offline Website build (${config.websiteImage}, network=none)...`,
+    allLogs.slice(-20),
+    88
+  );
+
+  const buildScript = `
+set -euo pipefail
 if node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts.lint ? 0 : 1)"; then
   npm run lint
 fi
@@ -288,23 +521,29 @@ fi
 tar -czf /out/website-dist.tar.gz -C dist .
 `.trim();
 
-  const args = buildDockerRunArgs({
-    containerName,
+  const buildContainerName = `${baseContainerName}-build`;
+  const buildArgs = buildDockerRunArgs({
+    containerName: buildContainerName,
     image: config.websiteImage,
+    phase: 'build',
     workspaceDir,
     outDir,
-    command: ['bash', '-lc', script],
-    networkMode: config.dockerNetwork,
+    depsCacheDir,
+    command: ['bash', '-lc', buildScript],
+    networkMode: 'none',
     cpus: config.dockerCpus,
     memory: config.dockerMemory,
     pidsLimit: config.dockerPids,
     extraEnv: { JOB_ID: job.jobId, CI: 'true' },
   });
 
-  const result = await runContainerWithTimeout(args, containerName, timeoutSec);
+  const result = await runContainerWithTimeout(buildArgs, buildContainerName, buildTimeoutSec, abortSignal);
   allLogs.push(...result.logs);
+  if (result.aborted) {
+    throw new Error('Website Docker build aborted');
+  }
   if (result.timedOut) {
-    throw new Error(`Website Docker build timed out after ${timeoutSec}s`);
+    throw new Error(`Website Docker build timed out after ${buildTimeoutSec}s`);
   }
   if (result.exitCode !== 0) {
     throw new Error(`Website Docker build failed with exit code ${result.exitCode}`);
@@ -335,7 +574,8 @@ tar -czf /out/website-dist.tar.gz -C dist .
   );
 
   const checks: TestCheckResult[] = [
-    { name: 'Docker Isolated Website Build', category: 'build', passed: true, detail: `Exit code 0 in ${config.websiteImage}` },
+    { name: 'Stage 1 npm Dependency Prep', category: 'build', passed: true, detail: `ignore-scripts, network=${config.dockerDepsNetwork}` },
+    { name: 'Stage 2 Offline Website Build', category: 'build', passed: true, detail: `Exit 0 in ${config.websiteImage} (network=none)` },
     { name: 'dist/index.html Verified', category: 'structure', passed: true, detail: 'Entry point found in compiled dist directory' },
     { name: 'Distribution Archive SHA-256', category: 'security', passed: true, detail: `SHA-256 ${distSha.slice(0, 16)}...` },
   ];
@@ -377,28 +617,33 @@ async function main() {
   console.log(`[MOTAWERI Worker] Capabilities:`, JSON.stringify(capabilities));
 
   let shuttingDown = false;
+  const shutdownController = new AbortController();
   const stop = () => {
     shuttingDown = true;
-    console.log('[MOTAWERI Worker] Shutdown signal received; exiting after current step.');
+    shutdownController.abort();
+    console.log('[MOTAWERI Worker] Shutdown signal received; aborting active container cleanly.');
   };
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
 
   let lastHeartbeat = 0;
+  let effectiveHeartbeatMs = config.heartbeatIntervalMs;
   while (!shuttingDown) {
     const now = Date.now();
-    if (now - lastHeartbeat >= config.heartbeatIntervalMs) {
+    if (now - lastHeartbeat >= effectiveHeartbeatMs) {
       capabilities = detectDockerCapabilities(config);
       try {
-        await client.heartbeat(config.workerName, capabilities);
+        const hb = await client.heartbeat(config.workerName, capabilities);
+        if (hb.limits) {
+          effectiveHeartbeatMs = reconcileConfigWithLimits(config, hb.limits).heartbeatIntervalMs;
+        }
         lastHeartbeat = now;
       } catch (err: any) {
-        console.error('[MOTAWERI Worker] Heartbeat error:', err?.message || err);
+        console.error('[MOTAWERI Worker] Heartbeat error:', redactSecrets(err?.message || String(err)));
       }
     }
 
     if (!capabilities.dockerAvailable || capabilities.supportedPlatforms.length === 0) {
-      // Strictly stay UNAVAILABLE and never claim jobs without Docker + builder image
       await new Promise((r) => setTimeout(r, config.pollIntervalMs));
       continue;
     }
@@ -407,18 +652,23 @@ async function main() {
       const claimed = await client.claimJob(capabilities);
       if (claimed) {
         console.log(`[MOTAWERI Worker] Claimed job ${claimed.jobId} (${claimed.platform}, lease=${claimed.lease.leaseId})`);
-        await processJob(config, client, claimed);
+        await processJob(config, client, claimed, shutdownController.signal);
         continue;
       }
     } catch (err: any) {
-      console.error('[MOTAWERI Worker] Poll/claim error:', err?.message || err);
+      console.error('[MOTAWERI Worker] Poll/claim error:', redactSecrets(err?.message || String(err)));
     }
 
     await new Promise((r) => setTimeout(r, config.pollIntervalMs));
   }
 }
 
-main().catch((err) => {
-  console.error('[MOTAWERI Worker] Fatal error:', err);
-  process.exit(1);
-});
+const isDirectEntry =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
+
+if (isDirectEntry) {
+  main().catch((err) => {
+    console.error('[MOTAWERI Worker] Fatal error:', err);
+    process.exit(1);
+  });
+}

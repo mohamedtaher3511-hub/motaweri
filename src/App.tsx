@@ -77,7 +77,7 @@ export default function App() {
     setOwnerPasscode('');
     setAuthToken(data.token);
     setCurrentUser(data.user);
-    setOwnerTab('CHAT');
+    setOwnerTab(data.user.role === 'OWNER' ? 'ADMIN' : 'CHAT');
 
     const quotasRes = await fetch('/api/quotas', {
       headers: { Authorization: `Bearer ${data.token}` },
@@ -411,6 +411,8 @@ export default function App() {
         onOpenNewProject={() => setIsNewProjectOpen(true)}
         quotas={quotas}
         onOpenQuotasModal={() => setIsQuotasOpen(true)}
+        ownerTab={ownerTab}
+        onToggleOwnerTab={(tab) => setOwnerTab(tab)}
       />
 
       {pendingOwnerUser && (

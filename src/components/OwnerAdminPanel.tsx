@@ -27,6 +27,7 @@ import {
   Check,
   FileText,
   Sliders,
+  Download,
 } from 'lucide-react';
 
 interface OwnerAdminPanelProps {
@@ -192,6 +193,32 @@ export const OwnerAdminPanel: React.FC<OwnerAdminPanelProps> = ({
     setTimeout(() => setCopiedToken(false), 2000);
   };
 
+  const handleDownloadExport = async (filename: string) => {
+    if (!authToken) return;
+    setStatusMessage(null);
+    try {
+      const res = await fetch(`/api/owner/exports/${encodeURIComponent(filename)}`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!res.ok) {
+        setStatusMessage(`تعذر تحميل الملف ${filename} (HTTP ${res.status}).`);
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setStatusMessage(`تم بدء تنزيل ${filename} بنجاح.`);
+    } catch {
+      setStatusMessage(`حدث خطأ أثناء تنزيل ${filename}.`);
+    }
+  };
+
   const androidCount = projects.filter((p) => p.platform === 'ANDROID').length;
   const webCount = projects.filter((p) => p.platform === 'WEBSITE').length;
   const regularUsersCount = users.filter((u) => u.role === 'REGULAR_CLIENT').length;
@@ -262,6 +289,45 @@ export const OwnerAdminPanel: React.FC<OwnerAdminPanelProps> = ({
           {statusMessage}
         </div>
       )}
+
+      {/* Phase 2 Direct Download Deliverables (Owner-Only Authenticated) */}
+      <div className="bg-slate-900 border border-amber-500/30 rounded-2xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-xl">
+        <div>
+          <h3 className="font-bold text-sm text-amber-300 flex items-center gap-2">
+            <Download className="w-4 h-4" />
+            <span>حزمة تسليم Phase 2 الجاهزة للتنزيل المباشر</span>
+          </h3>
+          <p className="text-xs text-slate-400 mt-1">
+            تنزيل آمن (مصادق للمالك فقط) للنسخة الأصلية غير المعدّلة من الأرشيف والـ diff وبيان التسليم.
+          </p>
+        </div>
+        <div className="flex items-center gap-2 flex-wrap shrink-0">
+          <button
+            type="button"
+            onClick={() => void handleDownloadExport('motaweri-phase2-export.zip')}
+            className="bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold px-3.5 py-2 rounded-xl flex items-center gap-1.5 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>motaweri-phase2-export.zip</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleDownloadExport('motaweri-phase2-from-baseline.diff')}
+            className="bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 text-xs font-bold px-3 py-2 rounded-xl flex items-center gap-1.5 cursor-pointer"
+          >
+            <FileText className="w-3.5 h-3.5 text-sky-400" />
+            <span>.diff</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleDownloadExport('motaweri-phase2-manifest.md')}
+            className="bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 text-xs font-bold px-3 py-2 rounded-xl flex items-center gap-1.5 cursor-pointer"
+          >
+            <FileText className="w-3.5 h-3.5 text-emerald-400" />
+            <span>manifest.md</span>
+          </button>
+        </div>
+      </div>
 
       {/* Quotas & Storage Overview */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">

@@ -8,7 +8,11 @@ import path from 'path';
 import { createMotaweriApp } from '../src/server/app.ts';
 import { Store } from '../src/server/store.ts';
 import { inspectTarGzArchive } from '../src/server/workerAuth.ts';
-import { buildDockerRunArgs, safeExtractTarGz } from '../worker/dockerRunner.ts';
+import { buildDockerRunArgs, redactSecrets as redactWorkerSecrets, safeExtractTarGz } from '../worker/dockerRunner.ts';
+import { computeUnifiedHeartbeatMs, loadWorkerConfig, reconcileConfigWithLimits } from '../worker/config.ts';
+import { WorkerApiClient } from '../worker/client.ts';
+import { extractAndroidMetadataFromWorkspace } from '../worker/report.ts';
+import { LeaseHeartbeatLoop } from '../worker/worker.ts';
 import type { Project, ProjectJob } from '../src/server/types.ts';
 
 function sha256(buf: Buffer): string {
@@ -36,6 +40,19 @@ with tarfile.open(out_path, 'w:gz') as tf:
 `;
   const res = spawnSync('python3', ['-c', py, targetPath, JSON.stringify(spec)], { encoding: 'utf8' });
   assert.strictEqual(res.status, 0, `tar creation failed: ${res.stderr}`);
+}
+
+function makeZipFromEntries(targetPath: string, spec: Record<string, string>) {
+  const py = `
+import json, sys, zipfile
+out_path, data_json = sys.argv[1], sys.argv[2]
+data = json.loads(data_json)
+with zipfile.ZipFile(out_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+    for name, body in data.items():
+        zf.writestr(name, body.encode('utf-8'))
+`;
+  const res = spawnSync('python3', ['-c', py, targetPath, JSON.stringify(spec)], { encoding: 'utf8' });
+  assert.strictEqual(res.status, 0, `zip creation failed: ${res.stderr}`);
 }
 
 async function runTests() {
@@ -264,10 +281,12 @@ async function runTests() {
       const args = buildDockerRunArgs({
         containerName: 'motaweri-test-c',
         image: 'motaweri-builder-website:latest',
+        phase: 'build',
         workspaceDir: tempWorkDir,
         outDir: tempWorkDir,
+        depsCacheDir: path.join(tempWorkDir, 'deps-cache'),
         command: ['echo', 'ok'],
-        networkMode: 'none',
+        networkMode: 'bridge', // Must be overridden to 'none' in phase='build'!
         cpus: '2',
         memory: '4g',
         pidsLimit: '256',
@@ -279,6 +298,8 @@ async function runTests() {
       assert(joined.includes('--security-opt=no-new-privileges'));
       assert(joined.includes('--read-only'));
       assert(joined.includes('--network none'));
+      assert(!joined.includes('--network bridge'));
+      assert(joined.includes(':/deps-cache:ro'));
       assert(joined.includes('--cpus 2'));
       assert(joined.includes('--memory 4g'));
       assert(joined.includes('--pids-limit 256'));
@@ -589,8 +610,47 @@ async function runTests() {
       });
       assert.strictEqual(badApkRes.status, 422);
 
-      // Minimal ZIP header for AAB marked unsigned -> server keeps signed=false even if header claims true!
-      const fakeZip = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00]);
+      // Reject truncated 10-byte fake PK\x03\x04 ZIP header (Phase 2.1 strict CRC/structure check)
+      const truncatedZip = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00]);
+      const truncAabRes = await fetch(`${baseUrl}/api/worker/jobs/${cJob.jobId}/artifacts`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${workerAToken}`,
+          'Content-Type': 'application/octet-stream',
+          'X-Lease-Id': cJob.lease.leaseId,
+          'X-Artifact-Kind': 'AAB',
+          'X-Artifact-Filename': 'truncated.aab',
+          'X-Artifact-SHA256': sha256(truncatedZip),
+        },
+        body: truncatedZip,
+      });
+      assert.strictEqual(truncAabRes.status, 422);
+
+      // Reject valid ZIP pretending to be APK when missing AndroidManifest.xml
+      const noManifestPath = path.join(tempWorkDir, 'no_manifest.apk');
+      makeZipFromEntries(noManifestPath, { 'classes.dex': 'stub' });
+      const noManifestBuf = fs.readFileSync(noManifestPath);
+      const noManifestRes = await fetch(`${baseUrl}/api/worker/jobs/${cJob.jobId}/artifacts`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${workerAToken}`,
+          'Content-Type': 'application/octet-stream',
+          'X-Lease-Id': cJob.lease.leaseId,
+          'X-Artifact-Kind': 'APK',
+          'X-Artifact-Filename': 'no-manifest.apk',
+          'X-Artifact-SHA256': sha256(noManifestBuf),
+        },
+        body: noManifestBuf,
+      });
+      assert.strictEqual(noManifestRes.status, 422);
+
+      // Valid ZIP structure for AAB marked unsigned -> server keeps signed=false even if header claims true!
+      const validAabPath = path.join(tempWorkDir, 'valid_unsigned.aab');
+      makeZipFromEntries(validAabPath, {
+        'BundleConfig.pb': 'config-placeholder',
+        'base/manifest/AndroidManifest.xml': '<manifest/>',
+      });
+      const validAabBuf = fs.readFileSync(validAabPath);
       const aabRes = await fetch(`${baseUrl}/api/worker/jobs/${cJob.jobId}/artifacts`, {
         method: 'POST',
         headers: {
@@ -599,11 +659,11 @@ async function runTests() {
           'X-Lease-Id': cJob.lease.leaseId,
           'X-Artifact-Kind': 'AAB',
           'X-Artifact-Filename': 'app-release.aab',
-          'X-Artifact-SHA256': sha256(fakeZip),
+          'X-Artifact-SHA256': sha256(validAabBuf),
           'X-Artifact-Signed': 'true',
           'X-Artifact-Signing-Details': 'unsigned release bundle',
         },
-        body: fakeZip,
+        body: validAabBuf,
       });
       assert.strictEqual(aabRes.status, 201);
       const aabData = await aabRes.json();
@@ -665,7 +725,336 @@ async function runTests() {
       reloaded.stopSweeper();
     });
 
-    console.log(`\nALL ${passed.length}/13 PHASE 2 VERIFICATION CHECKS PASSED.`);
+    // 14. Phase 2.1: Two-stage Docker networking (deps vs offline build) & unified timeouts
+    await check('14. Two-stage Docker deps allows bounded bridge while build enforces offline + unified timing', () => {
+      const depsArgs = buildDockerRunArgs({
+        containerName: 'motaweri-deps-c',
+        image: 'motaweri-builder-website:latest',
+        phase: 'deps',
+        workspaceDir: tempWorkDir,
+        outDir: tempWorkDir,
+        depsCacheDir: path.join(tempWorkDir, 'deps-cache'),
+        command: ['sh', '-c', 'npm ci --ignore-scripts'],
+        networkMode: 'bridge',
+        cpus: '2',
+        memory: '4g',
+        pidsLimit: '256',
+      }).join(' ');
+      assert(depsArgs.includes('--network bridge'));
+      assert(depsArgs.includes(':/deps-cache:rw'));
+      assert(depsArgs.includes('--user 1000:1000'));
+      assert(depsArgs.includes('--cap-drop=ALL'));
+      assert(!depsArgs.includes('docker.sock'));
+
+      const cfg = loadWorkerConfig({
+        MOTAWERI_SERVER_URL: baseUrl,
+        MOTAWERI_WORKER_TOKEN: 'mwk_dummy',
+        MOTAWERI_DOCKER_DEPS_NETWORK: 'bridge',
+        MOTAWERI_DEPS_TIMEOUT_SEC: '420',
+        MOTAWERI_BUILD_TIMEOUT_SEC: '600',
+        MOTAWERI_WORKER_HEARTBEAT_MS: '60000',
+      });
+      assert.strictEqual(cfg.dockerDepsNetwork, 'bridge');
+      assert.strictEqual(cfg.dockerBuildNetwork, 'none');
+      const reconciled = reconcileConfigWithLimits(cfg, {
+        leaseTimeoutSeconds: 120,
+        buildTimeoutSeconds: 500,
+      });
+      assert.strictEqual(computeUnifiedHeartbeatMs(120), 30_000);
+      assert.strictEqual(reconciled.heartbeatIntervalMs, 30_000);
+      assert.strictEqual(reconciled.buildTimeoutSeconds, 500);
+      assert.strictEqual(reconciled.depsTimeoutSeconds, 250);
+    });
+
+    // 15. Phase 2.1: Dynamic Android SDK extraction from Gradle (no hardcoded fallback)
+    await check('15. Android SDK metadata parsed dynamically from Gradle and null when absent', () => {
+      const missingDir = path.join(tempWorkDir, 'no-gradle');
+      fs.mkdirSync(missingDir, { recursive: true });
+      const emptyMeta = extractAndroidMetadataFromWorkspace(missingDir);
+      assert.strictEqual(emptyMeta.minSdk, null);
+      assert.strictEqual(emptyMeta.targetSdk, null);
+      assert.strictEqual(emptyMeta.compileSdk, null);
+
+      const gradleDir = path.join(tempWorkDir, 'has-gradle');
+      fs.mkdirSync(path.join(gradleDir, 'app'), { recursive: true });
+      fs.writeFileSync(
+        path.join(gradleDir, 'app', 'build.gradle.kts'),
+        `
+android {
+    compileSdk = 34
+    defaultConfig {
+        applicationId = "com.motaweri.dynamic"
+        minSdk = 26
+        targetSdk = 34
+        versionCode = 7
+        versionName = "2.1.0"
+    }
+}
+`
+      );
+      const parsed = extractAndroidMetadataFromWorkspace(gradleDir);
+      assert.strictEqual(parsed.minSdk, 26);
+      assert.strictEqual(parsed.targetSdk, 34);
+      assert.strictEqual(parsed.compileSdk, 34);
+      assert.strictEqual(parsed.applicationId, 'com.motaweri.dynamic');
+      assert.strictEqual(parsed.versionCode, 7);
+      assert.strictEqual(parsed.versionName, '2.1.0');
+      assert.strictEqual(parsed.sourceFile, 'app/build.gradle.kts');
+    });
+
+    // 16. Phase 2.1: Atomic periodic lease heartbeat + abort on lease loss (409)
+    await check('16. Live LeaseHeartbeatLoop renews active lease and aborts immediately on 409 lease loss', async () => {
+      // Register a fresh worker C for Phase 2.1 live tests
+      const regC = await fetch(`${baseUrl}/api/owner/workers`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'worker-gamma', supportedPlatforms: ['WEBSITE', 'ANDROID'] }),
+      });
+      const { token: workerCToken, worker: workerC } = await regC.json();
+
+      seedQueuedJob('proj_p21_hb', 'usr_vip_1', 'job_p21_hb', 'WEBSITE');
+      const claimRes = await fetch(`${baseUrl}/api/worker/claim`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${workerCToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          capabilities: {
+            dockerAvailable: true,
+            androidImageAvailable: false,
+            websiteImageAvailable: true,
+            supportedPlatforms: ['WEBSITE'],
+          },
+        }),
+      });
+      assert.strictEqual(claimRes.status, 200);
+      const claimed = await claimRes.json();
+      assert(typeof claimed.heartbeatIntervalSeconds === 'number' && claimed.heartbeatIntervalSeconds >= 5);
+
+      // Push expiresAt slightly closer to confirm renewal actually extends it forward
+      const liveJob = testStore.getJob('job_p21_hb')!;
+      const shortExpiry = new Date(Date.now() + 20_000).toISOString();
+      liveJob.lease!.expiresAt = shortExpiry;
+      testStore.save();
+
+      // Wrong worker cannot renew
+      const hijackRes = await fetch(`${baseUrl}/api/worker/jobs/job_p21_hb/heartbeat`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${workerBToken}`,
+          'Content-Type': 'application/json',
+          'X-Lease-Id': claimed.lease.leaseId,
+        },
+        body: JSON.stringify({}),
+      });
+      assert.strictEqual(hijackRes.status, 409);
+
+      const clientC = new WorkerApiClient(
+        loadWorkerConfig({ MOTAWERI_SERVER_URL: baseUrl, MOTAWERI_WORKER_TOKEN: workerCToken })
+      );
+      let abortedReason = '';
+      const loop = new LeaseHeartbeatLoop(
+        clientC,
+        'job_p21_hb',
+        claimed.lease.leaseId,
+        50,
+        (reason) => {
+          abortedReason = reason;
+        }
+      );
+      const renewedOk = await loop.tick();
+      assert.strictEqual(renewedOk, true);
+      assert(
+        new Date(testStore.getJob('job_p21_hb')!.lease!.expiresAt).getTime() >
+          new Date(shortExpiry).getTime() + 60_000,
+        'Expected atomic lease heartbeat to extend expiry forward'
+      );
+
+      // Now revoke worker C -> next heartbeat MUST return leaseLost and fire onLeaseLost abort callback
+      await fetch(`${baseUrl}/api/owner/workers/${workerC.id}/revoke`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      const afterRevokeOk = await loop.tick();
+      loop.stop();
+      assert.strictEqual(afterRevokeOk, false);
+      assert(abortedReason.length > 0, 'Expected LeaseHeartbeatLoop to invoke onLeaseLost');
+      assert.strictEqual(testStore.getJob('job_p21_hb')?.status, 'BUILD_QUEUED');
+    });
+
+    // 17. Phase 2.1: Idempotent artifact retry + tampered on-disk artifact blocks COMPLETED
+    await check('17. Idempotent artifact upload retry prevents duplicates & tampered disk file blocks COMPLETED', async () => {
+      const claimRes = await fetch(`${baseUrl}/api/worker/claim`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${workerBToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          capabilities: {
+            dockerAvailable: true,
+            androidImageAvailable: false,
+            websiteImageAvailable: true,
+            supportedPlatforms: ['WEBSITE'],
+          },
+        }),
+      });
+      assert.strictEqual(claimRes.status, 200);
+      const claimed = await claimRes.json();
+
+      const validSitePath = path.join(tempWorkDir, 'p21_idemp_site.tar.gz');
+      makeTarGzFromEntries(validSitePath, { 'index.html': '<!doctype html><html><body>OK</body></html>' });
+      const buf = fs.readFileSync(validSitePath);
+      const digest = sha256(buf);
+      const cbId = `art_${claimed.jobId}_${claimed.lease.leaseId}_website_dist_${digest.slice(0, 12)}`;
+
+      // First upload -> 201
+      const up1 = await fetch(`${baseUrl}/api/worker/jobs/${claimed.jobId}/artifacts`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${workerBToken}`,
+          'Content-Type': 'application/octet-stream',
+          'X-Lease-Id': claimed.lease.leaseId,
+          'X-Callback-Id': cbId,
+          'X-Artifact-Kind': 'WEBSITE_DIST',
+          'X-Artifact-Filename': 'site.tar.gz',
+          'X-Artifact-SHA256': digest,
+        },
+        body: buf,
+      });
+      assert.strictEqual(up1.status, 201);
+
+      // Exact same retry -> 200 idempotent: true, still only one WEBSITE_DIST record
+      const upRetry = await fetch(`${baseUrl}/api/worker/jobs/${claimed.jobId}/artifacts`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${workerBToken}`,
+          'Content-Type': 'application/octet-stream',
+          'X-Lease-Id': claimed.lease.leaseId,
+          'X-Callback-Id': cbId,
+          'X-Artifact-Kind': 'WEBSITE_DIST',
+          'X-Artifact-Filename': 'site.tar.gz',
+          'X-Artifact-SHA256': digest,
+        },
+        body: buf,
+      });
+      assert.strictEqual(upRetry.status, 200);
+      const retryData = await upRetry.json();
+      assert.strictEqual(retryData.idempotent, true);
+      const distCount = (testStore.getJob(claimed.jobId)!.artifacts || []).filter(
+        (a) => a.kind === 'WEBSITE_DIST'
+      ).length;
+      assert.strictEqual(distCount, 1);
+
+      // Same callbackId with DIFFERENT content -> 409 replay rejection
+      const diffPath = path.join(tempWorkDir, 'p21_diff_site.tar.gz');
+      makeTarGzFromEntries(diffPath, { 'index.html': '<!doctype html><html><body>DIFF</body></html>' });
+      const diffBuf = fs.readFileSync(diffPath);
+      const upConflict = await fetch(`${baseUrl}/api/worker/jobs/${claimed.jobId}/artifacts`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${workerBToken}`,
+          'Content-Type': 'application/octet-stream',
+          'X-Lease-Id': claimed.lease.leaseId,
+          'X-Callback-Id': cbId,
+          'X-Artifact-Kind': 'WEBSITE_DIST',
+          'X-Artifact-Filename': 'site.tar.gz',
+          'X-Artifact-SHA256': sha256(diffBuf),
+        },
+        body: diffBuf,
+      });
+      assert.strictEqual(upConflict.status, 409);
+
+      // Tamper with stored file on disk -> COMPLETED MUST be rejected with 422!
+      const storedArt = testStore.getJob(claimed.jobId)!.artifacts!.find((a) => a.kind === 'WEBSITE_DIST')!;
+      fs.writeFileSync(storedArt.storagePath, Buffer.from('TAMPERED-BYTES'));
+      const tamperedComplete = await fetch(`${baseUrl}/api/worker/jobs/${claimed.jobId}/complete`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${workerBToken}`,
+          'Content-Type': 'application/json',
+          'X-Lease-Id': claimed.lease.leaseId,
+          'X-Callback-Id': 'cb_complete_tampered',
+        },
+        body: JSON.stringify({
+          testReport: { buildExecuted: true, passed: true, totalTests: 1, passedTests: 1, failedTests: 0 },
+        }),
+      });
+      assert.strictEqual(tamperedComplete.status, 422);
+      assert.notStrictEqual(testStore.getJob(claimed.jobId)!.status, 'COMPLETED');
+
+      // Restore original bytes -> COMPLETED succeeds and does NOT fabricate minSdk/targetSdk
+      fs.writeFileSync(storedArt.storagePath, buf);
+      const okComplete = await fetch(`${baseUrl}/api/worker/jobs/${claimed.jobId}/complete`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${workerBToken}`,
+          'Content-Type': 'application/json',
+          'X-Lease-Id': claimed.lease.leaseId,
+          'X-Callback-Id': 'cb_complete_restored',
+        },
+        body: JSON.stringify({
+          testReport: { buildExecuted: true, passed: true, totalTests: 1, passedTests: 1, failedTests: 0 },
+          logs: ['token leak check mwk_wrk1.supersecretvalue123456'],
+        }),
+      });
+      assert.strictEqual(okComplete.status, 200);
+      const doneData = await okComplete.json();
+      assert.strictEqual(doneData.job.status, 'COMPLETED');
+      assert.strictEqual(doneData.job.testReport.minSdk, null);
+      assert.strictEqual(doneData.job.testReport.targetSdk, null);
+    });
+
+    // 18. Phase 2.1: Secret redaction in worker and server logs
+    await check('18. Secret values redacted in both worker runner and server logs', () => {
+      const sample = 'GEMINI_API_KEY=AIzaSyTestFakeKey1234567890123456 Bearer eyJhbGciOiJIUzI1NiJ9.abcdef mwk_wrk1.secretToken123456789';
+      const cleanedWorker = redactWorkerSecrets(sample);
+      assert(!cleanedWorker.includes('AIzaSyTestFakeKey1234567890123456'));
+      assert(!cleanedWorker.includes('secretToken123456789'));
+
+      const completedJob = testStore.getJob('job_p21_hb')!;
+      const joinedServerLogs = (completedJob.workerLogs || []).join('\n');
+      assert(!joinedServerLogs.includes('supersecretvalue123456'));
+      assert(joinedServerLogs.includes('[REDACTED]'));
+    });
+
+    // 19. Phase 2.1: Connection loss during build / server restart preserves active lease
+    await check('19. Server restart preserves active unexpired lease and recovers disconnected network gracefully', async () => {
+      seedQueuedJob('proj_p21_rst', 'usr_vip_1', 'job_p21_rst', 'WEBSITE');
+      const rJob = testStore.getJob('job_p21_rst')!;
+      rJob.status = 'BUILDING';
+      rJob.buildAttempts = 1;
+      rJob.maxBuildAttempts = 2;
+      rJob.lease = {
+        workerId: workerBId,
+        workerName: 'worker-beta',
+        leaseId: 'lease_active_restart',
+        claimedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 300_000).toISOString(),
+        attempt: 1,
+      };
+      testStore.save();
+
+      const reloaded = new Store(dataDir, false);
+      const afterRestart = reloaded.getJob('job_p21_rst')!;
+      assert.strictEqual(afterRestart.status, 'BUILDING');
+      assert.strictEqual(afterRestart.lease?.leaseId, 'lease_active_restart');
+      reloaded.stopSweeper();
+
+      // Simulate unreachable backend during lease heartbeat: loop records network failure without falsely aborting
+      const deadClient = new WorkerApiClient(
+        loadWorkerConfig({
+          MOTAWERI_SERVER_URL: 'http://127.0.0.1:1',
+          MOTAWERI_WORKER_TOKEN: workerBToken,
+        })
+      );
+      let falseAbort = false;
+      const netLoop = new LeaseHeartbeatLoop(deadClient, 'job_p21_rst', 'lease_active_restart', 50, () => {
+        falseAbort = true;
+      });
+      const netOk = await netLoop.tick();
+      netLoop.stop();
+      assert.strictEqual(netOk, false);
+      assert.strictEqual(falseAbort, false, 'Transient network error must NOT be treated as 409 lease loss');
+      assert.strictEqual(netLoop.getNetworkFailures(), 1);
+    });
+
+    console.log(`\nALL ${passed.length}/19 PHASE 2.1 VERIFICATION CHECKS PASSED.`);
   } finally {
     server.close();
     testStore.stopSweeper();

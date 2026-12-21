@@ -355,6 +355,57 @@ export class Store {
     return released;
   }
 
+  getHeartbeatIntervalSeconds(): number {
+    const safeLeaseSec = Math.max(20, this.buildLimits.leaseTimeoutSeconds || 600);
+    return Math.max(5, Math.min(60, Math.floor(safeLeaseSec / 4)));
+  }
+
+  /**
+   * Atomically renews an active build lease ONLY if:
+   * - the worker exists and is not revoked,
+   * - the job is in BUILDING or TESTING,
+   * - both workerId and leaseId match the active lease exactly,
+   * - the lease has not already expired.
+   */
+  renewJobLease(
+    jobId: string,
+    workerId: string,
+    leaseId: string,
+    nowMs: number = Date.now()
+  ): { ok: boolean; job?: ProjectJob; reason?: string } {
+    this.recoverExpiredLeases(nowMs);
+
+    const worker = this.workers.get(workerId);
+    if (!worker || worker.revoked) {
+      return { ok: false, reason: 'Worker is unknown or revoked' };
+    }
+
+    const job = this.jobs.get(jobId);
+    if (!job) {
+      return { ok: false, reason: 'Job not found' };
+    }
+    if (job.status !== 'BUILDING' && job.status !== 'TESTING') {
+      return { ok: false, reason: `Job status "${job.status}" does not hold an active build lease` };
+    }
+    if (!job.lease || !leaseId || job.lease.workerId !== workerId || job.lease.leaseId !== leaseId) {
+      return { ok: false, reason: 'Lease ownership or leaseId mismatch' };
+    }
+
+    const expMs = new Date(job.lease.expiresAt).getTime();
+    if (!Number.isFinite(expMs) || expMs <= nowMs) {
+      return { ok: false, reason: 'Job lease has already expired' };
+    }
+
+    const nowIso = new Date(nowMs).toISOString();
+    const leaseMs = Math.max(30, this.buildLimits.leaseTimeoutSeconds) * 1000;
+    job.lease.expiresAt = new Date(nowMs + leaseMs).toISOString();
+    job.updatedAt = nowIso;
+    worker.lastSeenAt = nowIso;
+    worker.updatedAt = nowIso;
+    this.save();
+    return { ok: true, job };
+  }
+
   private seedAccounts() {
     const now = new Date().toISOString();
     const owner: UserAccount = {

@@ -21,7 +21,17 @@ export interface ClaimedJobResponse {
   sourceDownloadToken: string;
   expectedSourceSha256: string;
   sourceSizeBytes: number;
+  heartbeatIntervalSeconds?: number;
   limits: BuildLimitsConfig;
+}
+
+export interface LeaseRenewResult {
+  ok: boolean;
+  status: number;
+  leaseLost: boolean;
+  expiresAt?: string;
+  limits?: BuildLimitsConfig;
+  error?: string;
 }
 
 function makeCallbackId(prefix: string): string {
@@ -69,7 +79,10 @@ export class WorkerApiClient {
     throw lastErr instanceof Error ? lastErr : new Error('Worker API network error');
   }
 
-  async heartbeat(name: string, capabilities: WorkerCapabilities): Promise<{ limits?: BuildLimitsConfig }> {
+  async heartbeat(
+    name: string,
+    capabilities: WorkerCapabilities
+  ): Promise<{ limits?: BuildLimitsConfig; heartbeatIntervalSeconds?: number }> {
     const res = await this.fetchWithRetry('/api/worker/heartbeat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -78,7 +91,59 @@ export class WorkerApiClient {
     if (!res.ok) {
       throw new Error(`Heartbeat failed (${res.status}): ${await res.text()}`);
     }
-    return (await res.json()) as { limits?: BuildLimitsConfig };
+    return (await res.json()) as { limits?: BuildLimitsConfig; heartbeatIntervalSeconds?: number };
+  }
+
+  /**
+   * Atomically renews the lease for an actively building job.
+   * Returns leaseLost=true when the server returns 403/409 so the worker immediately aborts the container.
+   */
+  async renewJobLease(
+    jobId: string,
+    leaseId: string,
+    status?: 'BUILDING' | 'TESTING',
+    logs: string[] = []
+  ): Promise<LeaseRenewResult> {
+    try {
+      const res = await this.fetchWithRetry(
+        `/api/worker/jobs/${jobId}/heartbeat`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Lease-Id': leaseId,
+          },
+          body: JSON.stringify({
+            leaseId,
+            status,
+            logs: logs.slice(-20),
+          }),
+        },
+        2
+      );
+      if (res.status === 409 || res.status === 403 || res.status === 404) {
+        const text = await res.text().catch(() => '');
+        return { ok: false, status: res.status, leaseLost: true, error: text || 'Lease lost' };
+      }
+      if (!res.ok) {
+        return { ok: false, status: res.status, leaseLost: false, error: await res.text().catch(() => '') };
+      }
+      const data = (await res.json()) as { lease?: BuildLease; limits?: BuildLimitsConfig };
+      return {
+        ok: true,
+        status: res.status,
+        leaseLost: false,
+        expiresAt: data.lease?.expiresAt,
+        limits: data.limits,
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        status: 0,
+        leaseLost: false,
+        error: err?.message || 'Network failure during lease heartbeat',
+      };
+    }
   }
 
   async claimJob(capabilities: WorkerCapabilities): Promise<ClaimedJobResponse | null> {
@@ -94,8 +159,7 @@ export class WorkerApiClient {
       },
       1
     );
-    if (res.status === 204) return null;
-    if (res.status === 409) {
+    if (res.status === 204 || res.status === 409) {
       return null;
     }
     if (!res.ok) {
@@ -135,14 +199,15 @@ export class WorkerApiClient {
     status: 'BUILDING' | 'TESTING',
     message: string,
     logs: string[] = [],
-    progressPercent?: number
+    progressPercent?: number,
+    callbackId: string = makeCallbackId('prog')
   ): Promise<void> {
     const res = await this.fetchWithRetry(`/api/worker/jobs/${jobId}/progress`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'X-Lease-Id': leaseId,
-        'X-Callback-Id': makeCallbackId('prog'),
+        'X-Callback-Id': callbackId,
       },
       body: JSON.stringify({
         leaseId,
@@ -164,13 +229,16 @@ export class WorkerApiClient {
     filePath: string,
     fileName: string,
     sha256: string,
-    opts?: { signed?: boolean; signingDetails?: string }
+    opts?: { signed?: boolean; signingDetails?: string; callbackId?: string }
   ): Promise<ArtifactRecord> {
     const body = fs.readFileSync(filePath);
+    // Deterministic idempotency key per (job, lease, kind, sha256) so retries never duplicate artifacts
+    const deterministicCallbackId =
+      opts?.callbackId || `art_${jobId}_${leaseId}_${kind.toLowerCase()}_${sha256.slice(0, 12)}`;
     const headers: Record<string, string> = {
       'Content-Type': 'application/octet-stream',
       'X-Lease-Id': leaseId,
-      'X-Callback-Id': makeCallbackId(`art_${kind.toLowerCase()}`),
+      'X-Callback-Id': deterministicCallbackId,
       'X-Artifact-Kind': kind,
       'X-Artifact-Filename': fileName,
       'X-Artifact-SHA256': sha256,
@@ -198,14 +266,15 @@ export class WorkerApiClient {
     jobId: string,
     leaseId: string,
     testReport: Partial<TestResultReport>,
-    logs: string[]
+    logs: string[],
+    callbackId: string = `done_${jobId}_${leaseId}`
   ): Promise<void> {
     const res = await this.fetchWithRetry(`/api/worker/jobs/${jobId}/complete`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'X-Lease-Id': leaseId,
-        'X-Callback-Id': makeCallbackId('done'),
+        'X-Callback-Id': callbackId,
       },
       body: JSON.stringify({
         leaseId,
@@ -223,14 +292,15 @@ export class WorkerApiClient {
     leaseId: string,
     error: string,
     retryable: boolean,
-    logs: string[]
+    logs: string[],
+    callbackId: string = `fail_${jobId}_${leaseId}`
   ): Promise<void> {
     await this.fetchWithRetry(`/api/worker/jobs/${jobId}/fail`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'X-Lease-Id': leaseId,
-        'X-Callback-Id': makeCallbackId('fail'),
+        'X-Callback-Id': callbackId,
       },
       body: JSON.stringify({
         leaseId,

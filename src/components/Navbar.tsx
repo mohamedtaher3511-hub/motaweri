@@ -9,6 +9,8 @@ interface NavbarProps {
   onOpenNewProject: () => void;
   quotas: PlatformQuotas | null;
   onOpenQuotasModal: () => void;
+  ownerTab?: 'CHAT' | 'ADMIN';
+  onToggleOwnerTab?: (tab: 'CHAT' | 'ADMIN') => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -18,6 +20,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenNewProject,
   quotas,
   onOpenQuotasModal,
+  ownerTab,
+  onToggleOwnerTab,
 }) => {
   return (
     <header className="border-b border-slate-800 bg-slate-950/90 backdrop-blur sticky top-0 z-40 text-slate-100">
@@ -98,6 +102,22 @@ export const Navbar: React.FC<NavbarProps> = ({
               ))}
             </select>
           </div>
+
+          {/* Always-visible Owner Admin Toggle (works on narrow/mobile screens too) */}
+          {currentUser.role === 'OWNER' && onToggleOwnerTab && (
+            <button
+              onClick={() => onToggleOwnerTab(ownerTab === 'ADMIN' ? 'CHAT' : 'ADMIN')}
+              className={`flex items-center gap-1.5 font-bold text-xs px-3 py-2 rounded-xl transition cursor-pointer border ${
+                ownerTab === 'ADMIN'
+                  ? 'bg-amber-500 text-slate-950 border-amber-400'
+                  : 'bg-purple-600 hover:bg-purple-500 text-white border-purple-400/50'
+              }`}
+              title="فتح أو إغلاق لوحة الإشراف وتنزيل حزمة Phase 2"
+            >
+              <Shield className="w-3.5 h-3.5" />
+              <span>{ownerTab === 'ADMIN' ? 'المحادثة' : 'لوحة الإشراف'}</span>
+            </button>
+          )}
 
           {/* New Project CTA */}
           <button

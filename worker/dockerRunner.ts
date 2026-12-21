@@ -5,13 +5,18 @@ import path from 'path';
 import type { PlatformType, WorkerCapabilities } from '../src/server/types.ts';
 import type { WorkerConfig } from './config.ts';
 
+export type DockerStage = 'deps' | 'build';
+
 export interface DockerRunSpec {
   containerName: string;
   image: string;
+  phase: DockerStage;
   workspaceDir: string;
   outDir: string;
+  depsCacheDir?: string;
   command: string[];
-  networkMode: string;
+  /** Used ONLY when phase === 'deps'. phase === 'build' is ALWAYS forced to 'none'. */
+  networkMode?: string;
   cpus: string;
   memory: string;
   pidsLimit: string;
@@ -21,7 +26,21 @@ export interface DockerRunSpec {
 export interface DockerExecutionResult {
   exitCode: number;
   timedOut: boolean;
+  aborted: boolean;
   logs: string[];
+}
+
+export function redactSecrets(input: string): string {
+  return String(input || '')
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_GOOGLE_KEY]')
+    .replace(/mwk_[a-zA-Z0-9_]+\.[A-Za-z0-9_-]{12,}/g, '[REDACTED_WORKER_TOKEN]')
+    .replace(/sk-[0-9A-Za-z_-]{16,}/g, '[REDACTED_API_KEY]')
+    .replace(/ghp_[0-9A-Za-z]{20,}/g, '[REDACTED_GITHUB_TOKEN]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]{16,}/gi, 'Bearer [REDACTED_TOKEN]')
+    .replace(
+      /(GEMINI_API_KEY|LOCAL_AI_API_KEY|MOTAWERI_WORKER_TOKEN|MOTAWERI_BUILD_WORKER_TOKEN|SESSION_SECRET|SOURCE_TOKEN_SECRET|PASSWORD)\s*[:=]\s*[^\s"']+/gi,
+      '$1=[REDACTED]'
+    );
 }
 
 function hasDockerImage(imageName: string): boolean {
@@ -58,7 +77,7 @@ export function detectDockerCapabilities(config: WorkerConfig): WorkerCapabiliti
   if (androidImageAvailable) supportedPlatforms.push('ANDROID');
   if (websiteImageAvailable) supportedPlatforms.push('WEBSITE');
 
-  let note = `Docker ${info.stdout.trim()} ready (network=${config.dockerNetwork}).`;
+  let note = `Docker ${info.stdout.trim()} ready (depsNetwork=${config.dockerDepsNetwork}, buildNetwork=none).`;
   if (supportedPlatforms.length === 0) {
     note = `Docker ${info.stdout.trim()} detected, but neither ${config.androidImage} nor ${config.websiteImage} image is built yet.`;
   }
@@ -75,21 +94,21 @@ export function detectDockerCapabilities(config: WorkerConfig): WorkerCapabiliti
 }
 
 /**
- * Pure builder for hardened Docker run arguments so tests can assert every isolation flag.
- * Security guarantees:
- * - Non-root UID/GID (1000:1000)
- * - Drop all Linux capabilities (--cap-drop=ALL)
- * - Prevent privilege escalation (--security-opt=no-new-privileges)
- * - Read-only root filesystem (--read-only) with constrained writable tmpfs
- * - Explicit network mode (default "none")
- * - Hard CPU, memory, swap, and PID limits
- * - Only explicit per-job input/output mounts; NO Docker socket, NO host secrets
+ * Pure builder for hardened two-stage Docker run arguments:
+ * - phase === 'deps': bounded network (default 'bridge', or 'none' for strict offline caches),
+ *   writable /deps-cache ONLY for resolving npm/Gradle dependencies with scripts disabled.
+ * - phase === 'build': ALWAYS enforces '--network none' with /deps-cache mounted read-only!
+ * - Both stages enforce: non-root (1000:1000), --cap-drop=ALL, --security-opt=no-new-privileges,
+ *   --read-only rootfs, bounded tmpfs, CPU/memory/swap/PID limits, NO Docker socket, NO secrets.
  */
 export function buildDockerRunArgs(spec: DockerRunSpec): string[] {
   const resolvedWs = path.resolve(spec.workspaceDir);
   const resolvedOut = path.resolve(spec.outDir);
 
-  const safeNetwork = spec.networkMode === 'bridge' ? 'bridge' : 'none';
+  // Build stage is strictly offline; only dependency preparation may use bridge networking
+  const safeNetwork =
+    spec.phase === 'deps' && spec.networkMode === 'bridge' ? 'bridge' : 'none';
+
   const args: string[] = [
     'run',
     '--rm',
@@ -117,19 +136,25 @@ export function buildDockerRunArgs(spec: DockerRunSpec): string[] {
     '--env',
     'HOME=/home/builder',
     '--env',
-    'GRADLE_USER_HOME=/home/builder/.gradle',
+    spec.depsCacheDir ? 'GRADLE_USER_HOME=/deps-cache/gradle' : 'GRADLE_USER_HOME=/home/builder/.gradle',
     '--env',
-    'npm_config_cache=/home/builder/.npm',
+    spec.depsCacheDir ? 'npm_config_cache=/deps-cache/npm' : 'npm_config_cache=/home/builder/.npm',
     '--volume',
     `${resolvedWs}:/workspace:rw`,
     '--volume',
     `${resolvedOut}:/out:rw`,
-    '--workdir',
-    '/workspace',
   ];
 
+  if (spec.depsCacheDir) {
+    const resolvedCache = path.resolve(spec.depsCacheDir);
+    const cacheMode = spec.phase === 'deps' ? 'rw' : 'ro';
+    args.push('--volume', `${resolvedCache}:/deps-cache:${cacheMode}`);
+  }
+
+  args.push('--workdir', '/workspace');
+
   // Allow only explicitly whitelisted non-secret build variables
-  const allowedEnvKeys = new Set(['BUILD_AAB', 'JOB_ID', 'CI']);
+  const allowedEnvKeys = new Set(['BUILD_AAB', 'JOB_ID', 'CI', 'MOTAWERI_STAGE']);
   if (spec.extraEnv) {
     for (const [k, v] of Object.entries(spec.extraEnv)) {
       if (allowedEnvKeys.has(k)) {
@@ -137,6 +162,7 @@ export function buildDockerRunArgs(spec: DockerRunSpec): string[] {
       }
     }
   }
+  args.push('--env', `MOTAWERI_STAGE=${spec.phase}`);
 
   args.push(spec.image, ...spec.command);
   return args;
@@ -199,7 +225,8 @@ except Exception as e:
 export async function runContainerWithTimeout(
   args: string[],
   containerName: string,
-  timeoutSeconds: number
+  timeoutSeconds: number,
+  abortSignal?: AbortSignal
 ): Promise<DockerExecutionResult> {
   return new Promise((resolve) => {
     const logs: string[] = [];
@@ -207,7 +234,7 @@ export async function runContainerWithTimeout(
     const pushLines = (chunk: Buffer) => {
       const text = chunk.toString('utf8');
       for (const line of text.split(/\r?\n/)) {
-        const trimmed = line.trim();
+        const trimmed = redactSecrets(line.trim());
         if (trimmed) {
           logs.push(trimmed.slice(0, 800));
           if (logs.length > maxLines) logs.shift();
@@ -217,28 +244,53 @@ export async function runContainerWithTimeout(
 
     const child = spawn('docker', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let timedOut = false;
+    let aborted = false;
+
+    const killContainer = () => {
+      spawnSync('docker', ['rm', '-f', containerName], { timeout: 10_000, stdio: 'ignore' });
+      try {
+        child.kill('SIGKILL');
+      } catch {}
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      logs.push('[MOTAWERI WORKER] Build container aborted (lease lost or shutdown requested).');
+      killContainer();
+    };
+
+    if (abortSignal) {
+      if (abortSignal.aborted) {
+        onAbort();
+        return resolve({ exitCode: 130, timedOut: false, aborted: true, logs });
+      }
+      abortSignal.addEventListener('abort', onAbort, { once: true });
+    }
 
     const timer = setTimeout(() => {
       timedOut = true;
       logs.push(`[MOTAWERI WORKER] Build container timed out after ${timeoutSeconds}s — terminating.`);
-      spawnSync('docker', ['rm', '-f', containerName], { timeout: 10_000, stdio: 'ignore' });
-      child.kill('SIGKILL');
+      killContainer();
     }, Math.max(10, timeoutSeconds) * 1000);
+
+    const cleanupListeners = () => {
+      clearTimeout(timer);
+      if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
+    };
 
     child.stdout?.on('data', pushLines);
     child.stderr?.on('data', pushLines);
 
     child.on('error', (err) => {
-      clearTimeout(timer);
-      logs.push(`[MOTAWERI WORKER] Docker spawn error: ${err.message}`);
-      resolve({ exitCode: 1, timedOut, logs });
+      cleanupListeners();
+      logs.push(`[MOTAWERI WORKER] Docker spawn error: ${redactSecrets(err.message)}`);
+      resolve({ exitCode: 1, timedOut, aborted, logs });
     });
 
     child.on('close', (code) => {
-      clearTimeout(timer);
-      // Best-effort cleanup in case container lingered
+      cleanupListeners();
       spawnSync('docker', ['rm', '-f', containerName], { timeout: 5000, stdio: 'ignore' });
-      resolve({ exitCode: timedOut ? 124 : code ?? 1, timedOut, logs });
+      resolve({ exitCode: timedOut ? 124 : aborted ? 130 : code ?? 1, timedOut, aborted, logs });
     });
   });
 }
