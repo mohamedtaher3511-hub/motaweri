@@ -240,11 +240,20 @@ async function runAndroidBuild(
     84
   );
 
+  const gradleProxyFlags = config.depsProxyUrl
+    ? (() => {
+        const u = new URL(config.depsProxyUrl);
+        const port = u.port || '3128';
+        return `-Dhttps.proxyHost=${u.hostname} -Dhttps.proxyPort=${port} -Dhttp.proxyHost=${u.hostname} -Dhttp.proxyPort=${port} -Dhttp.nonProxyHosts=localhost\\|127.0.0.1`;
+      })()
+    : '';
+
   const depsScript = `
 set -euo pipefail
-gradle --no-daemon --refresh-dependencies \
-  -Dorg.gradle.internal.http.connectionTimeout=60000 \
-  -Dorg.gradle.internal.http.socketTimeout=60000 \
+gradle --no-daemon --refresh-dependencies \\
+  -Dorg.gradle.internal.http.connectionTimeout=60000 \\
+  -Dorg.gradle.internal.http.socketTimeout=60000 \\
+  ${gradleProxyFlags} \\
   dependencies > /dev/null
 echo "[stage1] Gradle dependencies prepared in /deps-cache/gradle"
 `.trim();
@@ -260,6 +269,7 @@ echo "[stage1] Gradle dependencies prepared in /deps-cache/gradle"
     command: ['bash', '-lc', depsScript],
     networkMode: config.dockerDepsNetwork,
     depsAllowedHosts: config.dockerDepsAllowedHosts,
+    depsProxyUrl: config.depsProxyUrl,
     cpus: config.dockerCpus,
     memory: config.dockerMemory,
     pidsLimit: config.dockerPids,
@@ -502,6 +512,7 @@ echo "[stage1] npm dependencies prepared with lifecycle scripts disabled"
     command: ['bash', '-lc', depsScript],
     networkMode: config.dockerDepsNetwork,
     depsAllowedHosts: config.dockerDepsAllowedHosts,
+    depsProxyUrl: config.depsProxyUrl,
     cpus: config.dockerCpus,
     memory: config.dockerMemory,
     pidsLimit: config.dockerPids,

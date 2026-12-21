@@ -40,16 +40,24 @@ curl -fsS http://127.0.0.1:3000/api/health
 
 Register a worker in the web UI (**Owner Admin Panel → Build Workers**), copy the one-time `mwk_...` token into `MOTAWERI_WORKER_TOKEN` in `.env`, then start the socket proxy, worker, and Linux egress firewall:
 ```bash
-docker compose up -d docker-socket-proxy motaweri-worker
+docker compose up -d docker-socket-proxy motaweri-docker-policy motaweri-deps-proxy motaweri-worker
 sudo ./scripts/self-hosted.sh restrict-deps-egress
 ./scripts/self-hosted.sh status
 ```
 
-## 4. Persistent Volumes, Socket Proxy & Sibling Container Mounts
+## 4. Persistent Volumes, Socket Policy Proxy, Egress Proxy & Rootless Docker
 - **`motaweri_data` (`/data`)**: Stores `motaweri-state.json`, atomic backup `motaweri-state.backup.json`, generated `workspaces/`, and verified `artifacts/`.
 - **`/var/lib/motaweri-worker`**: Bind-mounted at the **exact same path** on host and worker container so sibling Docker build containers can resolve `/workspace`, `/out`, and `/deps-cache` mounts cleanly.
-- **Socket isolation:** Only `docker-socket-proxy` mounts `/var/run/docker.sock:ro` on the internal-only `docker_proxy_net`, exposing strictly container/image lifecycle APIs (`EXEC`, `VOLUMES`, `NETWORKS`, `SWARM`, `SECRETS`, `BUILD`, `SYSTEM`, `AUTH` all disabled). Neither `motaweri-server`, `motaweri-worker`, nor build containers mount `/var/run/docker.sock`.
-- **Stage 1 egress limit:** `motaweri-deps` disables inter-container communication (`enable_icc: false`), blocks metadata/control-plane hostnames via `--add-host`, disables npm lifecycle scripts, and pairs with `DOCKER-USER` iptables rules blocking RFC1918/metadata/non-443 traffic.
+- **Recommended Host Isolation (Priority Order):**
+  1. **Dedicated Worker VM** running a separate Docker daemon (strongest boundary from the MOTAWERI control plane).
+  2. **Rootless Docker Engine** (`MOTAWERI_DOCKER_SOCKET=/run/user/1000/docker.sock`) so even container-level escapes cannot obtain host `uid=0`.
+  3. Standard Docker daemon ONLY behind the two-tier proxy chain below.
+- **Two-Tier Docker Socket Isolation:** `motaweri-worker` communicates **only** with `motaweri-docker-policy:2375` (`docker_proxy_net`), which inspects every `POST /containers/create` JSON body (non-root `1000:1000`, read-only rootfs, `CapDrop=ALL`, `no-new-privileges`, allowlisted images, bounded CPU/memory/PIDs, mounts confined to `MOTAWERI_WORKER_DIR`, no secrets/control-plane env vars) and **denies `POST/DELETE/PUT /images/*`**, forwarding approved calls over `docker_raw_proxy_net` to `docker-socket-proxy`.
+- **Stage 1 Real Egress Filtering:** `motaweri-deps` is now `internal: true` (`enable_icc: false`, `enable_ipv6: false`) with zero direct internet or DNS routing. Stage 1 dependency prep routes HTTPS `CONNECT :443` through `motaweri-deps-proxy`, which enforces exact `MOTAWERI_DEPS_ALLOWED_HOSTS` matching, DNS resolution + IP pinning (mitigating DNS rebinding), and blocks RFC1918/loopback/CGNAT/metadata/multicast/IPv6-mapped private targets. Stage 2 untrusted builds always run with `--network none` and `/deps-cache:ro`.
+- **Known Residual Risks:**
+  - `motaweri-deps-proxy` does not perform TLS MITM inspection; same-IP domain fronting over an allowlisted host's IP remains theoretically possible without a full TLS-inspecting proxy.
+  - Because `motaweri-deps-proxy` blocks unknown CDN hosts, if npm/Gradle redirects to an unlisted CDN domain, Stage 1 will fail closed until that verified CDN hostname is explicitly added to `MOTAWERI_DEPS_ALLOWED_HOSTS`.
+  - When running on a shared rootful Docker daemon instead of Rootless Docker or a dedicated VM, kernel-level container escape risk still exists.
 
 ## 5. Stop, Logs, Backup & Restore
 ```bash

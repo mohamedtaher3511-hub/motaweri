@@ -19,8 +19,15 @@ import {
   loadWorkerConfig,
   reconcileConfigWithLimits,
   sanitizeDepsNetworkMode,
+  sanitizeDepsProxyUrl,
   validateAllowedDepsHosts,
 } from '../worker/config.ts';
+import {
+  createEgressProxyServer,
+  isDisallowedIpAddress,
+  validateRedirectTarget,
+} from '../worker/egressProxy.ts';
+import { createDockerApiPolicyProxy } from '../worker/dockerApiPolicy.ts';
 import { WorkerApiClient } from '../worker/client.ts';
 import { extractAndroidMetadataFromWorkspace } from '../worker/report.ts';
 import { LeaseHeartbeatLoop } from '../worker/worker.ts';
@@ -1067,16 +1074,22 @@ android {
     });
 
     // 20. Phase 3 Security: Docker Worker & Socket Proxy hardening
-    await check('20. Docker worker isolated behind docker-socket-proxy with non-root & no DOCKER_HOST leak into builds', () => {
+    await check('20. Docker worker isolated behind two-tier socket policy proxy with non-root & no DOCKER_HOST leak into builds', () => {
       const compose = fs.readFileSync(path.resolve(process.cwd(), 'docker-compose.yml'), 'utf8');
       assert(compose.includes('docker-socket-proxy:'), 'Expected docker-socket-proxy service');
-      assert(compose.includes('internal: true'), 'Expected internal-only docker_proxy_net');
+      assert(compose.includes('motaweri-docker-policy:'), 'Expected motaweri-docker-policy service');
+      assert(compose.includes('motaweri-deps-proxy:'), 'Expected motaweri-deps-proxy service');
+      assert(compose.includes('internal: true'), 'Expected internal-only networks');
       assert(compose.includes('ALLOW_START: "1"') && compose.includes('EXEC: "0"') && compose.includes('VOLUMES: "0"'));
       const workerBlock = compose.split('\n  motaweri-worker:\n')[1]?.split('\n  builder-website:\n')[0] || '';
       assert(workerBlock.length > 100, 'Expected complete motaweri-worker service block');
       assert(!workerBlock.includes('/var/run/docker.sock'), 'Worker must NOT mount docker.sock directly');
       assert(workerBlock.includes('user: "1000:1000"'), 'Worker must run non-root');
-      assert(workerBlock.includes('DOCKER_HOST: tcp://docker-socket-proxy:2375'));
+      assert(workerBlock.includes('DOCKER_HOST: tcp://motaweri-docker-policy:2375'));
+      assert(workerBlock.includes('MOTAWERI_DEPS_PROXY_URL: ${MOTAWERI_DEPS_PROXY_URL:-http://motaweri-deps-proxy:3128}'));
+      const depsNetBlock = compose.split('\n  motaweri_deps_net:\n')[1]?.split('\n  motaweri_egress_wan:\n')[0] || '';
+      assert(depsNetBlock.includes('internal: true'), 'motaweri_deps_net must be internal: true');
+      assert(depsNetBlock.includes('enable_ipv6: false'), 'motaweri_deps_net must disable IPv6');
 
       assert.throws(() =>
         buildDockerRunArgs({
@@ -1324,7 +1337,287 @@ android {
       );
     });
 
-    console.log(`\nALL ${passed.length}/22 PHASE 3 SECURITY & PHASE 2.1 VERIFICATION CHECKS PASSED.`);
+    // 23. Phase 3.1: Real HTTPS CONNECT egress proxy (allowlist, private/metadata IPs, DNS rebinding, redirects)
+    await check('23. Egress proxy enforces strict host allowlist, blocks private/metadata IPs, DNS rebinding, and unsafe redirects', async () => {
+      // Direct IP range matrix
+      for (const badIp of [
+        '0.0.0.0', '10.0.0.1', '100.64.0.1', '127.0.0.1', '169.254.169.254',
+        '172.16.0.1', '192.168.1.1', '224.0.0.1', '255.255.255.255',
+        '::', '::1', '::ffff:127.0.0.1', '::ffff:169.254.169.254',
+        '64:ff9b::169.254.169.254', 'fc00::1', 'fd12:3456::1', 'fe80::1', 'ff02::1',
+        '0177.0.0.1', 'not-an-ip',
+      ]) {
+        assert.strictEqual(isDisallowedIpAddress(badIp), true, `Expected IP to be blocked: ${badIp}`);
+      }
+      for (const publicIp of ['104.16.25.34', '142.250.185.46', '2606:4700::6810:1922']) {
+        assert.strictEqual(isDisallowedIpAddress(publicIp), false, `Expected public IP allowed: ${publicIp}`);
+      }
+
+      const allow = ['registry.npmjs.org', 'dl.google.com'];
+      const allowSet = new Set(allow);
+      let dnsResponses: Record<string, Array<{ address: string; family: number }>> = {
+        'registry.npmjs.org': [{ address: '104.16.25.34', family: 4 }],
+        'dl.google.com': [{ address: '142.250.185.46', family: 4 }],
+      };
+
+      const proxy = createEgressProxyServer({
+        allowedHosts: allow,
+        dnsLookup: async (h) => dnsResponses[h] || [],
+        connectTimeoutMs: 1500,
+      });
+      await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+      const proxyPort = (proxy.address() as any).port as number;
+
+      const sendRaw = (payload: string): Promise<string> =>
+        import('net').then(({ default: netMod }) =>
+          new Promise<string>((resolve, reject) => {
+            const s = netMod.connect(proxyPort, '127.0.0.1', () => s.write(payload));
+            let buf = '';
+            s.on('data', (c) => {
+              buf += c.toString('utf8');
+              if (buf.includes('\r\n\r\n')) {
+                s.destroy();
+                resolve(buf);
+              }
+            });
+            s.on('error', reject);
+          })
+        );
+
+      try {
+        // Plain HTTP GET rejected
+        const getRes = await sendRaw('GET http://registry.npmjs.org/pkg HTTP/1.1\r\nHost: registry.npmjs.org\r\n\r\n');
+        assert(getRes.startsWith('HTTP/1.1 403'), `Expected 403 for plain GET, got: ${getRes}`);
+
+        // Unauthorized host, subdomain trick, trailing-dot trick, wrong port, raw metadata/loopback IP rejected
+        for (const badTarget of [
+          'evil.example:443',
+          'sub.registry.npmjs.org:443',
+          'registry.npmjs.org.:443',
+          'registry.npmjs.org:80',
+          'registry.npmjs.org:22',
+          'registry.npmjs.org:2375',
+          '169.254.169.254:443',
+          '127.0.0.1:443',
+          'localhost:443',
+          'metadata.google.internal:443',
+        ]) {
+          const res = await sendRaw(`CONNECT ${badTarget} HTTP/1.1\r\nHost: ${badTarget}\r\n\r\n`);
+          assert(res.startsWith('HTTP/1.1 403'), `Expected 403 for CONNECT ${badTarget}, got: ${res}`);
+        }
+
+        // DNS rebinding / dual-record attack (one public + one metadata/private IP) rejected
+        dnsResponses['registry.npmjs.org'] = [
+          { address: '104.16.25.34', family: 4 },
+          { address: '169.254.169.254', family: 4 },
+        ];
+        const rebindRes = await sendRaw('CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\n\r\n');
+        assert(rebindRes.startsWith('HTTP/1.1 403'), `Expected 403 for dual-record DNS rebinding, got: ${rebindRes}`);
+
+        // IPv4-mapped IPv6 metadata rebinding rejected
+        dnsResponses['registry.npmjs.org'] = [{ address: '::ffff:127.0.0.1', family: 6 }];
+        const v6Rebind = await sendRaw('CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\n\r\n');
+        assert(v6Rebind.startsWith('HTTP/1.1 403'), `Expected 403 for IPv4-mapped loopback, got: ${v6Rebind}`);
+
+        // Redirect target validation
+        const redirGood = await validateRedirectTarget(
+          'https://dl.google.com/dl/android/maven2/',
+          allowSet,
+          async (h) => (h === 'dl.google.com' ? [{ address: '142.250.185.46', family: 4 }] : [])
+        );
+        assert.strictEqual(redirGood.ok, true);
+
+        for (const badRedir of [
+          'http://dl.google.com/x',
+          'https://evil.example/pkg.tgz',
+          'https://user:pass@dl.google.com/x',
+          'https://dl.google.com:8443/x',
+          'https://169.254.169.254/latest/meta-data/',
+        ]) {
+          const r = await validateRedirectTarget(badRedir, allowSet, async () => [{ address: '142.250.185.46', family: 4 }]);
+          assert.strictEqual(r.ok, false, `Expected redirect blocked: ${badRedir}`);
+        }
+        const rebindRedir = await validateRedirectTarget(
+          'https://dl.google.com/x',
+          allowSet,
+          async () => [{ address: '10.0.0.2', family: 4 }]
+        );
+        assert.strictEqual(rebindRedir.ok, false);
+      } finally {
+        proxy.close();
+      }
+    });
+
+    // 24. Phase 3.1: Stage 1 proxy env injection & Stage 2 strict offline guarantee
+    await check('24. Proxy env injected ONLY in Stage 1 deps and rejected on invalid URL or Stage 2 build', () => {
+      assert.strictEqual(sanitizeDepsProxyUrl(undefined), undefined);
+      assert.strictEqual(sanitizeDepsProxyUrl('http://motaweri-deps-proxy:3128'), 'http://motaweri-deps-proxy:3128');
+      assert.throws(() => sanitizeDepsProxyUrl('https://motaweri-deps-proxy:3128'));
+      assert.throws(() => sanitizeDepsProxyUrl('http://user:pass@motaweri-deps-proxy:3128'));
+      assert.throws(() => sanitizeDepsProxyUrl('http://motaweri-deps-proxy:3128/path'));
+      assert.throws(() => sanitizeDepsProxyUrl('http://motaweri-deps-proxy:3128?x=1'));
+
+      const stage1Args = buildDockerRunArgs({
+        containerName: 'motaweri-p31-deps',
+        image: 'motaweri-builder-website:latest',
+        phase: 'deps',
+        workspaceDir: tempWorkDir,
+        outDir: tempWorkDir,
+        depsCacheDir: path.join(tempWorkDir, 'deps-cache'),
+        command: ['echo', 'ok'],
+        networkMode: 'motaweri-deps',
+        depsAllowedHosts: ['registry.npmjs.org'],
+        depsProxyUrl: 'http://motaweri-deps-proxy:3128',
+        cpus: '1',
+        memory: '1g',
+        pidsLimit: '64',
+      }).join(' ');
+      assert(stage1Args.includes('HTTPS_PROXY=http://motaweri-deps-proxy:3128'));
+      assert(stage1Args.includes('npm_config_strict_ssl=true'));
+
+      const stage2Args = buildDockerRunArgs({
+        containerName: 'motaweri-p31-build',
+        image: 'motaweri-builder-website:latest',
+        phase: 'build',
+        workspaceDir: tempWorkDir,
+        outDir: tempWorkDir,
+        depsCacheDir: path.join(tempWorkDir, 'deps-cache'),
+        command: ['echo', 'ok'],
+        networkMode: 'motaweri-deps',
+        depsProxyUrl: 'http://motaweri-deps-proxy:3128',
+        cpus: '1',
+        memory: '1g',
+        pidsLimit: '64',
+      }).join(' ');
+      assert(stage2Args.includes('--network none'));
+      assert(!stage2Args.includes('HTTPS_PROXY'));
+      assert(!stage2Args.includes('motaweri-deps-proxy'));
+    });
+
+    // 25. Phase 3.1: Payload-validating Docker API Policy Proxy (live HTTP proxy regression test)
+    await check('25. Docker API policy proxy blocks POST/DELETE /images/*, dangerous endpoints, and unsafe container payloads', async () => {
+      const upstreamHits: string[] = [];
+      const mockDocker = http.createServer((req, res) => {
+        upstreamHits.push(`${req.method} ${req.url}`);
+        res.writeHead(req.method === 'POST' ? 201 : 200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, id: 'mock-container-123' }));
+      });
+      await new Promise<void>((resolve) => mockDocker.listen(0, '127.0.0.1', resolve));
+      const mockPort = (mockDocker.address() as any).port as number;
+
+      const policyProxy = createDockerApiPolicyProxy({
+        upstreamHost: '127.0.0.1',
+        upstreamPort: mockPort,
+        allowedImages: ['motaweri-builder-website:latest', 'motaweri-builder-android:latest'],
+        allowedWorkerDir: tempWorkDir,
+        allowedDepsNetwork: 'motaweri-deps',
+      });
+      await new Promise<void>((resolve) => policyProxy.listen(0, '127.0.0.1', resolve));
+      const policyUrl = `http://127.0.0.1:${(policyProxy.address() as any).port}`;
+
+      const safePayload = () => ({
+        Image: 'motaweri-builder-website:latest',
+        User: '1000:1000',
+        Labels: { 'motaweri.managed': 'true', 'motaweri.stage': 'build' },
+        Env: ['CI=true', 'JOB_ID=j1'],
+        HostConfig: {
+          Privileged: false,
+          ReadonlyRootfs: true,
+          CapDrop: ['ALL'],
+          SecurityOpt: ['no-new-privileges'],
+          NetworkMode: 'none',
+          Binds: [
+            `${path.join(tempWorkDir, 'ws')}:/workspace:rw`,
+            `${path.join(tempWorkDir, 'deps-cache')}:/deps-cache:ro`,
+          ],
+          NanoCpus: 1_000_000_000,
+          Memory: 1024 * 1024 * 1024,
+          PidsLimit: 128,
+        },
+      });
+
+      try {
+        // Blocked Docker API endpoints (must NEVER reach mockDocker)
+        for (const [m, p] of [
+          ['POST', '/v1.45/images/create?fromImage=alpine'],
+          ['DELETE', '/v1.45/images/motaweri-builder-website:latest'],
+          ['GET', '/v1.45/images/json'],
+          ['GET', '/v1.45/images/alpine%3Alatest/json'],
+          ['POST', '/v1.45/containers/abc/exec'],
+          ['GET', '/v1.45/volumes'],
+          ['GET', '/v1.45/networks'],
+          ['GET', '/v1.45/secrets'],
+          ['GET', '/v1.45/containers/../secrets'],
+        ] as const) {
+          const r = await fetch(`${policyUrl}${p}`, { method: m });
+          assert.strictEqual(r.status, 403, `Expected 403 for ${m} ${p}, got ${r.status}`);
+        }
+        assert.strictEqual(upstreamHits.length, 0, `Denied endpoints must never hit upstream: ${upstreamHits.join(', ')}`);
+
+        // Blocked POST /containers/create payloads
+        const badMutations: Array<(b: ReturnType<typeof safePayload>) => void> = [
+          (b) => { b.HostConfig.Privileged = true; },
+          (b) => { b.User = '0:0'; },
+          (b) => { b.Image = 'alpine:latest'; },
+          (b) => { b.HostConfig.ReadonlyRootfs = false; },
+          (b) => { b.HostConfig.CapDrop = []; },
+          (b) => { (b.HostConfig as any).CapAdd = ['SYS_ADMIN']; },
+          (b) => { b.HostConfig.SecurityOpt = []; },
+          (b) => { b.HostConfig.NetworkMode = 'host'; },
+          (b) => { b.HostConfig.NetworkMode = 'bridge'; },
+          (b) => { b.HostConfig.NetworkMode = 'motaweri-deps'; }, // forbidden when stage=build
+          (b) => { b.HostConfig.Binds = ['/var/run/docker.sock:/var/run/docker.sock:ro']; },
+          (b) => { b.HostConfig.Binds = ['/etc:/etc:ro']; },
+          (b) => { b.HostConfig.Binds = [`${path.join(tempWorkDir, 'deps-cache')}:/deps-cache:rw`]; }, // must be :ro in build
+          (b) => { b.Env.push('DOCKER_HOST=tcp://docker-socket-proxy:2375'); },
+          (b) => { b.Env.push('SESSION_SECRET=leaked'); },
+          (b) => { (b.HostConfig as any).PidMode = 'host'; },
+          (b) => { b.HostConfig.Memory = 0; },
+        ];
+        for (const mutate of badMutations) {
+          const body = safePayload();
+          mutate(body);
+          const r = await fetch(`${policyUrl}/v1.45/containers/create`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          assert.strictEqual(r.status, 403, `Expected 403 for mutated payload: ${JSON.stringify(body)}`);
+        }
+        assert.strictEqual(upstreamHits.length, 0);
+
+        // Allowed read-only image inspect & hardened Stage 2 container create
+        const imgInspect = await fetch(
+          `${policyUrl}/v1.45/images/${encodeURIComponent('motaweri-builder-website:latest')}/json`
+        );
+        assert.strictEqual(imgInspect.status, 200);
+
+        const okCreate = await fetch(`${policyUrl}/v1.45/containers/create`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(safePayload()),
+        });
+        assert.strictEqual(okCreate.status, 201);
+
+        // Allowed Stage 1 deps container on motaweri-deps with writable /deps-cache
+        const depsCreate = safePayload();
+        depsCreate.Labels['motaweri.stage'] = 'deps';
+        depsCreate.HostConfig.NetworkMode = 'motaweri-deps';
+        depsCreate.HostConfig.Binds = [`${path.join(tempWorkDir, 'deps-cache')}:/deps-cache:rw`];
+        const okDepsCreate = await fetch(`${policyUrl}/v1.45/containers/create`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(depsCreate),
+        });
+        assert.strictEqual(okDepsCreate.status, 201);
+        assert.strictEqual(upstreamHits.length, 3);
+      } finally {
+        policyProxy.close();
+        mockDocker.close();
+      }
+    });
+
+    console.log(`\nALL ${passed.length}/25 PHASE 3.1 FINAL SECURITY & PHASE 2.1 VERIFICATION CHECKS PASSED.`);
   } finally {
     server.close();
     testStore.stopSweeper();

@@ -27,6 +27,8 @@ export interface WorkerConfig {
   dockerDepsNetwork: string;
   /** Allowlisted package registry hostnames permitted for Stage 1 dependency resolution. */
   dockerDepsAllowedHosts: string[];
+  /** Optional internal egress-filtering HTTPS CONNECT proxy URL for Stage 1 only. */
+  depsProxyUrl?: string;
   /** Network mode for Stage 2 untrusted build container (default & enforced: 'none'). */
   dockerBuildNetwork: 'none';
   dockerCpus: string;
@@ -75,6 +77,31 @@ export function validateAllowedDepsHosts(raw: string | undefined): string[] {
 }
 
 /**
+ * Validates the internal Stage 1 egress proxy URL (HTTP only, no credentials/path/query).
+ */
+export function sanitizeDepsProxyUrl(raw: string | undefined): string | undefined {
+  const value = String(raw || '').trim();
+  if (!value) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`Invalid MOTAWERI_DEPS_PROXY_URL: ${value}`);
+  }
+  if (parsed.protocol !== 'http:') {
+    throw new Error('MOTAWERI_DEPS_PROXY_URL must use http:// on the internal deps network');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('MOTAWERI_DEPS_PROXY_URL must not contain embedded credentials');
+  }
+  if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
+    throw new Error('MOTAWERI_DEPS_PROXY_URL must not contain path, query, or fragment');
+  }
+  const port = parsed.port || '3128';
+  return `http://${parsed.hostname}:${port}`;
+}
+
+/**
  * Computes a safe heartbeat interval guaranteed to renew well before lease expiry
  * (approximately leaseTimeoutSeconds / 4, clamped between 5s and 60s).
  */
@@ -103,6 +130,7 @@ export function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env): WorkerCo
     env.MOTAWERI_DOCKER_DEPS_NETWORK || env.MOTAWERI_DOCKER_NETWORK
   );
   const dockerDepsAllowedHosts = validateAllowedDepsHosts(env.MOTAWERI_DEPS_ALLOWED_HOSTS);
+  const depsProxyUrl = sanitizeDepsProxyUrl(env.MOTAWERI_DEPS_PROXY_URL);
 
   return {
     serverUrl,
@@ -115,6 +143,7 @@ export function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env): WorkerCo
     websiteImage: (env.MOTAWERI_DOCKER_WEBSITE_IMAGE || 'motaweri-builder-website:latest').trim(),
     dockerDepsNetwork,
     dockerDepsAllowedHosts,
+    depsProxyUrl,
     // Untrusted compilation/test stage is strictly offline after dependency preparation
     dockerBuildNetwork: 'none',
     dockerCpus: (env.MOTAWERI_DOCKER_CPUS || '2').trim(),

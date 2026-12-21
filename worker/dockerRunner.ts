@@ -3,7 +3,12 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import type { PlatformType, WorkerCapabilities } from '../src/server/types.ts';
-import { sanitizeDepsNetworkMode, validateAllowedDepsHosts, type WorkerConfig } from './config.ts';
+import {
+  sanitizeDepsNetworkMode,
+  sanitizeDepsProxyUrl,
+  validateAllowedDepsHosts,
+  type WorkerConfig,
+} from './config.ts';
 
 export type DockerStage = 'deps' | 'build';
 
@@ -19,6 +24,8 @@ export interface DockerRunSpec {
   networkMode?: string;
   /** Optional allowlisted registry hosts for Stage 1 dependency prep only. */
   depsAllowedHosts?: string[];
+  /** Optional internal egress-filtering proxy URL for Stage 1 dependency prep only. */
+  depsProxyUrl?: string;
   cpus: string;
   memory: string;
   pidsLimit: string;
@@ -282,6 +289,19 @@ export function buildDockerRunArgs(spec: DockerRunSpec): string[] {
     }
     const allowedHosts = validateAllowedDepsHosts(spec.depsAllowedHosts?.join(','));
     args.push('--env', `MOTAWERI_DEPS_ALLOWED_HOSTS=${allowedHosts.join(',')}`);
+    const safeProxy = sanitizeDepsProxyUrl(spec.depsProxyUrl);
+    if (safeProxy) {
+      args.push(
+        '--env', `HTTP_PROXY=${safeProxy}`,
+        '--env', `HTTPS_PROXY=${safeProxy}`,
+        '--env', `http_proxy=${safeProxy}`,
+        '--env', `https_proxy=${safeProxy}`,
+        '--env', `npm_config_proxy=${safeProxy}`,
+        '--env', `npm_config_https_proxy=${safeProxy}`,
+        '--env', 'npm_config_strict_ssl=true',
+        '--env', 'NO_PROXY=localhost,127.0.0.1'
+      );
+    }
   }
 
   if (spec.depsCacheDir) {

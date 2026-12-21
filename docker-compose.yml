@@ -51,7 +51,9 @@ services:
       retries: 3
       start_period: 20s
 
-  # Scoped Docker API proxy — the ONLY container allowed to touch /var/run/docker.sock (read-only)
+  # Scoped Docker API proxy — the ONLY container allowed to touch the Docker socket (read-only).
+  # RECOMMENDED: Point MOTAWERI_DOCKER_SOCKET to a Rootless Docker socket (/run/user/1000/docker.sock)
+  # or run the entire worker stack inside a dedicated VM isolated from the control-plane host.
   docker-socket-proxy:
     image: tecnativa/docker-socket-proxy:0.3.0
     container_name: motaweri-docker-proxy
@@ -63,7 +65,7 @@ services:
     security_opt:
       - no-new-privileges:true
     environment:
-      # Minimal API allowlist required for launching/inspecting/stopping isolated sibling build containers
+      # Coarse endpoint allowlist — payload inspection and POST/DELETE /images/* denial happen in motaweri-docker-policy.
       LOG_LEVEL: warning
       CONTAINERS: "1"
       IMAGES: "1"
@@ -94,9 +96,63 @@ services:
       TASKS: "0"
       VOLUMES: "0"
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ${MOTAWERI_DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock:ro
     networks:
+      - docker_raw_proxy_net
+
+  # Payload-validating Docker API policy proxy — blocks POST/DELETE /images/* and inspects POST /containers/create JSON
+  motaweri-docker-policy:
+    image: motaweri-worker:latest
+    container_name: motaweri-docker-policy
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,noexec,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    cpus: 0.5
+    mem_limit: 256m
+    pids_limit: 64
+    depends_on:
+      docker-socket-proxy:
+        condition: service_started
+    command: ["./node_modules/.bin/tsx", "worker/dockerApiPolicy.ts"]
+    environment:
+      MOTAWERI_DOCKER_POLICY_PORT: "2375"
+      MOTAWERI_DOCKER_UPSTREAM_URL: http://docker-socket-proxy:2375
+      MOTAWERI_ALLOWED_BUILDER_IMAGES: ${MOTAWERI_ALLOWED_BUILDER_IMAGES:-motaweri-builder-website:latest,motaweri-builder-android:latest}
+      MOTAWERI_WORKER_DIR: /var/lib/motaweri-worker
+      MOTAWERI_DOCKER_DEPS_NETWORK: ${MOTAWERI_DOCKER_DEPS_NETWORK:-motaweri-deps}
+    networks:
+      - docker_raw_proxy_net
       - docker_proxy_net
+
+  # Stage 1 allowlisting HTTPS CONNECT egress proxy (exact host allowlist + DNS IP pinning + private/metadata IP block)
+  motaweri-deps-proxy:
+    image: motaweri-worker:latest
+    container_name: motaweri-deps-proxy
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,noexec,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    cpus: 0.5
+    mem_limit: 256m
+    pids_limit: 64
+    command: ["./node_modules/.bin/tsx", "worker/egressProxy.ts"]
+    environment:
+      MOTAWERI_EGRESS_PROXY_PORT: "3128"
+      MOTAWERI_DEPS_ALLOWED_HOSTS: ${MOTAWERI_DEPS_ALLOWED_HOSTS:-registry.npmjs.org,repo.maven.apache.org,dl.google.com,plugins.gradle.org,services.gradle.org}
+    networks:
+      - motaweri_deps_net
+      - motaweri_egress_wan
 
   motaweri-worker:
     build:
@@ -119,10 +175,12 @@ services:
     depends_on:
       motaweri-server:
         condition: service_healthy
-      docker-socket-proxy:
+      motaweri-docker-policy:
+        condition: service_started
+      motaweri-deps-proxy:
         condition: service_started
     environment:
-      DOCKER_HOST: tcp://docker-socket-proxy:2375
+      DOCKER_HOST: tcp://motaweri-docker-policy:2375
       MOTAWERI_SERVER_URL: ${MOTAWERI_WORKER_SERVER_URL:-http://motaweri-server:3000}
       MOTAWERI_WORKER_NAME: ${MOTAWERI_WORKER_NAME:-docker-worker-1}
       MOTAWERI_WORKER_TOKEN: ${MOTAWERI_WORKER_TOKEN:-${MOTAWERI_BUILD_WORKER_TOKEN:-}}
@@ -133,6 +191,7 @@ services:
       MOTAWERI_DOCKER_WEBSITE_IMAGE: ${MOTAWERI_DOCKER_WEBSITE_IMAGE:-motaweri-builder-website:latest}
       MOTAWERI_DOCKER_DEPS_NETWORK: ${MOTAWERI_DOCKER_DEPS_NETWORK:-motaweri-deps}
       MOTAWERI_DEPS_ALLOWED_HOSTS: ${MOTAWERI_DEPS_ALLOWED_HOSTS:-registry.npmjs.org,repo.maven.apache.org,dl.google.com,plugins.gradle.org,services.gradle.org}
+      MOTAWERI_DEPS_PROXY_URL: ${MOTAWERI_DEPS_PROXY_URL:-http://motaweri-deps-proxy:3128}
       MOTAWERI_DOCKER_CPUS: ${MOTAWERI_DOCKER_CPUS:-2}
       MOTAWERI_DOCKER_MEMORY: ${MOTAWERI_DOCKER_MEMORY:-4g}
       MOTAWERI_DOCKER_PIDS: ${MOTAWERI_DOCKER_PIDS:-256}
@@ -164,21 +223,36 @@ services:
 networks:
   motaweri_backend:
     driver: bridge
+  # Raw socket-proxy network (internal only: ONLY docker-socket-proxy and motaweri-docker-policy)
+  docker_raw_proxy_net:
+    driver: bridge
+    internal: true
+  # Validated Docker policy network (internal only: ONLY motaweri-docker-policy and motaweri-worker)
   docker_proxy_net:
     driver: bridge
     internal: true
-  # Dedicated Stage 1 dependency-prep network (ICC disabled).
-  # Pair with `./scripts/self-hosted.sh restrict-deps-egress` on Linux host to block RFC1918/metadata/non-443 egress.
+  # Dedicated Stage 1 dependency-prep network — INTERNAL ONLY + ICC disabled + IPv6 disabled.
+  # Stage 1 containers have NO direct internet or DNS access; all HTTPS CONNECT traffic goes through motaweri-deps-proxy.
   motaweri_deps_net:
     name: motaweri-deps
+    driver: bridge
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.enable_icc: "false"
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+  # Outbound WAN network attached ONLY to motaweri-deps-proxy (pair with host iptables restrict-deps-egress)
+  motaweri_egress_wan:
     driver: bridge
     enable_ipv6: false
     driver_opts:
       com.docker.network.bridge.enable_icc: "false"
-      com.docker.network.bridge.enable_ip_masquerade: "true"
     ipam:
       config:
-        - subnet: 172.30.0.0/24
+        - subnet: 172.30.1.0/24
 
 volumes:
   motaweri_data:

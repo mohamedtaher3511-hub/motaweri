@@ -49,6 +49,11 @@ case "$CMD" in
     done
     if command -v docker >/dev/null 2>&1; then
       docker compose version || echo "  [MISSING] docker compose v2"
+      if docker info --format '{{.SecurityOptions}}' 2>/dev/null | grep -qi rootless; then
+        echo "  [OK] Docker Engine is running in ROOTLESS mode (recommended)"
+      else
+        echo "  [WARN] Docker Engine is NOT rootless; consider rootless Docker or a dedicated worker VM"
+      fi
     else
       echo "  [MISSING] docker compose v2"
     fi
@@ -136,7 +141,7 @@ case "$CMD" in
 
   restrict-deps-egress)
     require_docker
-    SUBNET="${MOTAWERI_DEPS_SUBNET:-172.30.0.0/24}"
+    SUBNET="${MOTAWERI_DEPS_SUBNET:-172.30.1.0/24}"
     if ! command -v iptables >/dev/null 2>&1; then
       echo "ERROR: iptables is required on the Linux host to enforce egress firewall rules." >&2
       exit 1
