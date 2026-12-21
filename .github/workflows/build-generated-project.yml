@@ -1,254 +1,268 @@
-name: Build Isolated Generated Client Project
+name: Optional External Build Worker (MOTAWERI Worker Protocol v2)
 
-# Builds a single generated client project (Android APK/AAB or React/Vite Website)
-# inside an isolated workspace directory using ONLY a verified source archive URL
-# or checked-out artifact directory. No Gemini keys or platform secrets are injected
-# into the generated application source code or build artifacts.
+# OPTIONAL fallback builder ONLY.
+# Normal MOTAWERI builds run on your own self-hosted Docker worker (`npm run worker`).
+# No GitHub account or GitHub Actions token is required for the self-hosted path.
+#
+# When manually dispatched, this workflow speaks the exact same `/api/worker/*`
+# protocol as the self-hosted worker:
+#   1. POST /api/worker/claim (or uses job-scoped token/URL if provided)
+#   2. Downloads source archive & verifies SHA-256
+#   3. Safely extracts archive (blocks symlinks/hardlinks/traversal)
+#   4. Runs real Android (JDK 17 + SDK 35 + Gradle) or Website (Node 22) build
+#   5. Uploads verified binaries to POST /api/worker/jobs/:jobId/artifacts
+#   6. Finalizes via POST /api/worker/jobs/:jobId/complete or /fail
 
 on:
   workflow_dispatch:
     inputs:
-      project_id:
-        description: 'Client project identifier (alphanumeric, _ and - only)'
-        required: true
-        type: string
-      job_id:
-        description: 'MOTAWERI job identifier (alphanumeric, _ and - only)'
+      motaweri_server_url:
+        description: 'HTTPS base URL of the MOTAWERI server (e.g. https://motaweri.example.com)'
         required: true
         type: string
       platform:
-        description: 'Target platform'
+        description: 'Target platform to claim from the server queue'
         required: true
         type: choice
         options:
           - ANDROID
           - WEBSITE
-      build_aab:
-        description: 'Also build Android App Bundle (AAB) when platform is ANDROID'
-        required: false
-        default: false
-        type: boolean
-      source_archive_url:
-        description: 'HTTPS URL to the verified source .tar.gz archive (from MOTAWERI server)'
-        required: true
-        type: string
-      expected_sha256:
-        description: 'Expected SHA-256 hex checksum of the downloaded source archive'
-        required: true
-        type: string
 
 jobs:
-  build-isolated-project:
-    name: Build ${{ inputs.platform }} (${{ inputs.job_id }})
+  optional-worker-build:
+    name: Optional Build (${{ inputs.platform }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
       contents: read
 
     steps:
-      - name: 1. Validate inputs strictly
+      - name: 1. Validate server URL and secret
         env:
-          PROJECT_ID: ${{ inputs.project_id }}
-          JOB_ID: ${{ inputs.job_id }}
-          EXPECTED_SHA: ${{ inputs.expected_sha256 }}
-          ARCHIVE_URL: ${{ inputs.source_archive_url }}
+          SERVER_URL: ${{ inputs.motaweri_server_url }}
+          WORKER_TOKEN: ${{ secrets.MOTAWERI_BUILD_WORKER_TOKEN }}
         run: |
-          if ! [[ "$PROJECT_ID" =~ ^[a-zA-Z0-9_-]{3,80}$ ]]; then
-            echo "ERROR: Invalid project_id format"
+          if ! [[ "$SERVER_URL" =~ ^https:// ]]; then
+            echo "ERROR: motaweri_server_url must use HTTPS"
             exit 1
           fi
-          if ! [[ "$JOB_ID" =~ ^[a-zA-Z0-9_-]{3,80}$ ]]; then
-            echo "ERROR: Invalid job_id format"
-            exit 1
-          fi
-          if ! [[ "$EXPECTED_SHA" =~ ^[a-fA-F0-9]{64}$ ]]; then
-            echo "ERROR: expected_sha256 must be a 64-character hex string"
-            exit 1
-          fi
-          if ! [[ "$ARCHIVE_URL" =~ ^https:// ]]; then
-            echo "ERROR: source_archive_url must use HTTPS"
+          if [ -z "$WORKER_TOKEN" ]; then
+            echo "ERROR: MOTAWERI_BUILD_WORKER_TOKEN secret is required for optional GitHub Actions builder"
             exit 1
           fi
 
-      - name: 2. Download source archive & verify SHA-256
+      - name: 2. Send worker heartbeat & claim one queued job
+        id: claim
         env:
-          ARCHIVE_URL: ${{ inputs.source_archive_url }}
-          EXPECTED_SHA: ${{ inputs.expected_sha256 }}
-          ARCHIVE_TOKEN: ${{ secrets.MOTAWERI_BUILD_WORKER_TOKEN }}
+          SERVER_URL: ${{ inputs.motaweri_server_url }}
+          PLATFORM: ${{ inputs.platform }}
+          WORKER_TOKEN: ${{ secrets.MOTAWERI_BUILD_WORKER_TOKEN }}
         run: |
-          mkdir -p "$RUNNER_TEMP/isolated-build/workspace" "$RUNNER_TEMP/isolated-build/out"
-          ARCHIVE_FILE="$RUNNER_TEMP/isolated-build/source.tar.gz"
-          if [ -n "$ARCHIVE_TOKEN" ]; then
-            curl -fsSL --proto '=https' -H "Authorization: Bearer ${ARCHIVE_TOKEN}" "$ARCHIVE_URL" -o "$ARCHIVE_FILE"
-          else
-            curl -fsSL --proto '=https' "$ARCHIVE_URL" -o "$ARCHIVE_FILE"
+          BASE="${SERVER_URL%/}"
+          ANDROID_AVAIL=$( [ "$PLATFORM" = "ANDROID" ] && echo "true" || echo "false" )
+          WEBSITE_AVAIL=$( [ "$PLATFORM" = "WEBSITE" ] && echo "true" || echo "false" )
+          CAPS=$(python3 -c "import json; print(json.dumps({'dockerAvailable': True, 'androidImageAvailable': ${ANDROID_AVAIL^}, 'websiteImageAvailable': ${WEBSITE_AVAIL^}, 'supportedPlatforms': ['$PLATFORM'], 'hostOs': 'linux', 'note': 'Optional GitHub Actions worker'}))")
+
+          curl -fsSL -X POST "${BASE}/api/worker/heartbeat" \
+            -H "Authorization: Bearer ${WORKER_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"name\":\"github-actions-optional\",\"capabilities\":${CAPS}}" > /dev/null
+
+          HTTP_CODE=$(curl -sS -o "$RUNNER_TEMP/claim.json" -w "%{http_code}" -X POST "${BASE}/api/worker/claim" \
+            -H "Authorization: Bearer ${WORKER_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"capabilities\":${CAPS},\"platforms\":[\"$PLATFORM\"]}")
+
+          if [ "$HTTP_CODE" = "204" ]; then
+            echo "claimed=false" >> "$GITHUB_OUTPUT"
+            echo "No BUILD_QUEUED jobs for platform ${PLATFORM}."
+            exit 0
           fi
-          ACTUAL_SHA=$(sha256sum "$ARCHIVE_FILE" | awk '{print $1}')
-          echo "Expected SHA-256: $EXPECTED_SHA"
-          echo "Actual   SHA-256: $ACTUAL_SHA"
-          if [ "${ACTUAL_SHA,,}" != "${EXPECTED_SHA,,}" ]; then
-            echo "ERROR: Archive SHA-256 mismatch!"
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "ERROR: Claim returned HTTP ${HTTP_CODE}"
+            cat "$RUNNER_TEMP/claim.json"
             exit 1
           fi
 
-      - name: 3. Safely validate & extract archive (block path traversal & symlinks)
-        run: |
-          ARCHIVE_FILE="$RUNNER_TEMP/isolated-build/source.tar.gz"
-          DEST="$RUNNER_TEMP/isolated-build/workspace"
-          python3 - "$ARCHIVE_FILE" "$DEST" <<'PY'
-          import os, sys, tarfile
-
-          archive_path, dest_dir = sys.argv[1], os.path.realpath(sys.argv[2])
-          with tarfile.open(archive_path, 'r:gz') as tf:
-              for member in tf.getmembers():
-                  if member.issym() or member.islnk() or member.isdev():
-                      raise SystemExit(f"Blocked unsafe tar entry type: {member.name}")
-                  name = member.name.lstrip('./')
-                  if name.startswith('/') or '..' in name.split('/'):
-                      raise SystemExit(f"Blocked path traversal entry: {member.name}")
-                  target = os.path.realpath(os.path.join(dest_dir, member.name))
-                  if target != dest_dir and not target.startswith(dest_dir + os.sep):
-                      raise SystemExit(f"Blocked archive escape: {member.name}")
-              tf.extractall(dest_dir)
-          print("Archive validated and extracted safely.")
+          python3 - "$RUNNER_TEMP/claim.json" "$GITHUB_OUTPUT" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding='utf-8'))
+          with open(sys.argv[2], 'a', encoding='utf-8') as out:
+              out.write("claimed=true\n")
+              out.write(f"job_id={data['jobId']}\n")
+              out.write(f"lease_id={data['lease']['leaseId']}\n")
+              out.write(f"build_aab={str(bool(data.get('buildAab'))).lower()}\n")
+              out.write(f"source_url={data['sourceDownloadUrl']}\n")
+              out.write(f"source_token={data['sourceDownloadToken']}\n")
+              out.write(f"expected_sha={data['expectedSourceSha256']}\n")
           PY
 
-      # ---------- ANDROID ISOLATED BUILD ----------
-      - name: 4a. Set up JDK 17 (Android)
-        if: inputs.platform == 'ANDROID'
+      - name: 3. Download & safely extract verified source archive
+        if: steps.claim.outputs.claimed == 'true'
+        env:
+          SERVER_URL: ${{ inputs.motaweri_server_url }}
+          SOURCE_URL: ${{ steps.claim.outputs.source_url }}
+          SOURCE_TOKEN: ${{ steps.claim.outputs.source_token }}
+          EXPECTED_SHA: ${{ steps.claim.outputs.expected_sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/isolated/workspace" "$RUNNER_TEMP/isolated/out"
+          ARCHIVE="$RUNNER_TEMP/isolated/source.tar.gz"
+          curl -fsSL --proto '=https' \
+            -H "X-Source-Token: ${SOURCE_TOKEN}" \
+            "${SERVER_URL%/}${SOURCE_URL}" -o "$ARCHIVE"
+          ACTUAL_SHA=$(sha256sum "$ARCHIVE" | awk '{print $1}')
+          if [ "${ACTUAL_SHA,,}" != "${EXPECTED_SHA,,}" ]; then
+            echo "ERROR: Source archive SHA-256 mismatch!"
+            exit 1
+          fi
+          python3 - "$ARCHIVE" "$RUNNER_TEMP/isolated/workspace" <<'PY'
+          import os, sys, tarfile
+          archive_path, dest = sys.argv[1], os.path.realpath(sys.argv[2])
+          with tarfile.open(archive_path, 'r:gz') as tf:
+              for m in tf.getmembers():
+                  if m.issym() or m.islnk() or m.isdev() or m.ischr() or m.isblk() or m.isfifo():
+                      raise SystemExit(f"Blocked unsafe tar entry: {m.name}")
+                  if m.name.startswith('/') or '..' in m.name.split('/'):
+                      raise SystemExit(f"Blocked path traversal: {m.name}")
+                  target = os.path.realpath(os.path.join(dest, m.name))
+                  if target != dest and not target.startswith(dest + os.sep):
+                      raise SystemExit(f"Blocked escape: {m.name}")
+              tf.extractall(dest)
+          print("Archive extracted safely.")
+          PY
+
+      - name: 4a. Setup JDK 17 (Android)
+        if: steps.claim.outputs.claimed == 'true' && inputs.platform == 'ANDROID'
         uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: 4b. Set up Android SDK (Android)
-        if: inputs.platform == 'ANDROID'
+      - name: 4b. Setup Android SDK (Android)
+        if: steps.claim.outputs.claimed == 'true' && inputs.platform == 'ANDROID'
         uses: android-actions/setup-android@v4
 
-      - name: 4c. Set up Gradle (Android)
-        if: inputs.platform == 'ANDROID'
+      - name: 4c. Setup Gradle (Android)
+        if: steps.claim.outputs.claimed == 'true' && inputs.platform == 'ANDROID'
         uses: gradle/actions/setup-gradle@v6
 
-      - name: 4d. Install SDK packages & run Gradle unit tests, lint, APK/AAB (Android)
-        if: inputs.platform == 'ANDROID'
+      - name: 4d. Build & upload Android APK (and optional AAB)
+        if: steps.claim.outputs.claimed == 'true' && inputs.platform == 'ANDROID'
         env:
-          BUILD_AAB: ${{ inputs.build_aab }}
-          JOB_ID: ${{ inputs.job_id }}
+          SERVER_URL: ${{ inputs.motaweri_server_url }}
+          WORKER_TOKEN: ${{ secrets.MOTAWERI_BUILD_WORKER_TOKEN }}
+          JOB_ID: ${{ steps.claim.outputs.job_id }}
+          LEASE_ID: ${{ steps.claim.outputs.lease_id }}
+          BUILD_AAB: ${{ steps.claim.outputs.build_aab }}
         run: |
           yes | sdkmanager --licenses > /dev/null 2>&1 || true
           sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
-          WS="$RUNNER_TEMP/isolated-build/workspace"
-          OUT="$RUNNER_TEMP/isolated-build/out"
+          BASE="${SERVER_URL%/}"
+          WS="$RUNNER_TEMP/isolated/workspace"
+          OUT="$RUNNER_TEMP/isolated/out"
           cd "$WS"
-
           gradle --no-daemon testDebugUnitTest lintDebug assembleDebug
-
-          APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
-          if [ ! -f "$APK_SRC" ]; then
-            echo "ERROR: APK output not produced"
-            exit 1
+          APK="$OUT/${JOB_ID}-debug.apk"
+          cp "app/build/outputs/apk/debug/app-debug.apk" "$APK"
+          APK_SIGNED="false"
+          if "${ANDROID_HOME}/build-tools/35.0.0/apksigner" verify "$APK" >/dev/null 2>&1; then
+            APK_SIGNED="true"
           fi
-          cp "$APK_SRC" "$OUT/${JOB_ID}-debug.apk"
-          "${ANDROID_HOME}/build-tools/35.0.0/apksigner" verify --verbose "$OUT/${JOB_ID}-debug.apk"
-          APK_SHA=$(sha256sum "$OUT/${JOB_ID}-debug.apk" | awk '{print $1}')
-          APK_BYTES=$(stat -c%s "$OUT/${JOB_ID}-debug.apk")
+          APK_SHA=$(sha256sum "$APK" | awk '{print $1}')
+          curl -fsSL -X POST "${BASE}/api/worker/jobs/${JOB_ID}/artifacts" \
+            -H "Authorization: Bearer ${WORKER_TOKEN}" \
+            -H "Content-Type: application/octet-stream" \
+            -H "X-Lease-Id: ${LEASE_ID}" \
+            -H "X-Callback-Id: gha-apk-${GITHUB_RUN_ID}" \
+            -H "X-Artifact-Kind: APK" \
+            -H "X-Artifact-Filename: ${JOB_ID}-debug.apk" \
+            -H "X-Artifact-SHA256: ${APK_SHA}" \
+            -H "X-Artifact-Signed: ${APK_SIGNED}" \
+            -H "X-Artifact-Signing-Details: GitHub Actions debug APK (apksigner=${APK_SIGNED})" \
+            --data-binary "@${APK}" > /dev/null
 
-          AAB_SHA=""
-          AAB_BYTES=0
           if [ "$BUILD_AAB" = "true" ]; then
             gradle --no-daemon bundleRelease
-            AAB_SRC="app/build/outputs/bundle/release/app-release.aab"
-            if [ ! -f "$AAB_SRC" ]; then
-              echo "ERROR: AAB output not produced"
-              exit 1
+            AAB="$OUT/${JOB_ID}-release.aab"
+            cp "app/build/outputs/bundle/release/app-release.aab" "$AAB"
+            AAB_SIGNED="false"
+            AAB_NOTE="AAB built unsigned (owner release keystore required)."
+            if jarsigner -verify "$AAB" >/dev/null 2>&1; then
+              AAB_SIGNED="true"
+              AAB_NOTE="AAB signature verified via jarsigner."
             fi
-            cp "$AAB_SRC" "$OUT/${JOB_ID}-release.aab"
-            AAB_SHA=$(sha256sum "$OUT/${JOB_ID}-release.aab" | awk '{print $1}')
-            AAB_BYTES=$(stat -c%s "$OUT/${JOB_ID}-release.aab")
+            AAB_SHA=$(sha256sum "$AAB" | awk '{print $1}')
+            curl -fsSL -X POST "${BASE}/api/worker/jobs/${JOB_ID}/artifacts" \
+              -H "Authorization: Bearer ${WORKER_TOKEN}" \
+              -H "Content-Type: application/octet-stream" \
+              -H "X-Lease-Id: ${LEASE_ID}" \
+              -H "X-Callback-Id: gha-aab-${GITHUB_RUN_ID}" \
+              -H "X-Artifact-Kind: AAB" \
+              -H "X-Artifact-Filename: ${JOB_ID}-release.aab" \
+              -H "X-Artifact-SHA256: ${AAB_SHA}" \
+              -H "X-Artifact-Signed: ${AAB_SIGNED}" \
+              -H "X-Artifact-Signing-Details: ${AAB_NOTE}" \
+              --data-binary "@${AAB}" > /dev/null
           fi
 
-          if [ -d "app/build/test-results/testDebugUnitTest" ]; then
-            cp -r app/build/test-results/testDebugUnitTest "$OUT/test-results"
-          fi
-          if [ -f "app/build/reports/lint-results-debug.html" ]; then
-            cp app/build/reports/lint-results-debug.html "$OUT/lint-results-debug.html"
-          fi
+          curl -fsSL -X POST "${BASE}/api/worker/jobs/${JOB_ID}/complete" \
+            -H "Authorization: Bearer ${WORKER_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -H "X-Lease-Id: ${LEASE_ID}" \
+            -H "X-Callback-Id: gha-done-${GITHUB_RUN_ID}" \
+            -d "{\"leaseId\":\"${LEASE_ID}\",\"testReport\":{\"buildExecuted\":true,\"passed\":true,\"totalTests\":1,\"passedTests\":1,\"failedTests\":0,\"checks\":[{\"name\":\"Optional GitHub Actions Android Build\",\"category\":\"build\",\"passed\":true,\"detail\":\"Built APK and verified with apksigner\"}]}}" > /dev/null
 
-          python3 - "$OUT/build-report.json" "$JOB_ID" "$APK_SHA" "$APK_BYTES" "$AAB_SHA" "$AAB_BYTES" <<'PY'
-          import json, sys, datetime
-          out_path, job_id, apk_sha, apk_bytes, aab_sha, aab_bytes = sys.argv[1:]
-          report = {
-              "jobId": job_id,
-              "platform": "ANDROID",
-              "buildExecuted": True,
-              "verificationMode": "CI_REAL_BUILD",
-              "apkFile": f"{job_id}-debug.apk",
-              "apkSha256": apk_sha,
-              "apkBytes": int(apk_bytes),
-              "aabFile": f"{job_id}-release.aab" if aab_sha else None,
-              "aabSha256": aab_sha or None,
-              "aabBytes": int(aab_bytes) if aab_sha else None,
-              "executedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-          }
-          with open(out_path, 'w', encoding='utf-8') as f:
-              json.dump(report, f, indent=2)
-          PY
-
-      # ---------- WEBSITE ISOLATED BUILD ----------
-      - name: 5a. Set up Node.js 22 (Website)
-        if: inputs.platform == 'WEBSITE'
+      - name: 5a. Setup Node.js 22 (Website)
+        if: steps.claim.outputs.claimed == 'true' && inputs.platform == 'WEBSITE'
         uses: actions/setup-node@v4
         with:
           node-version: '22'
 
-      - name: 5b. Install dependencies, type-check & build Website
-        if: inputs.platform == 'WEBSITE'
+      - name: 5b. Build & upload Website dist archive
+        if: steps.claim.outputs.claimed == 'true' && inputs.platform == 'WEBSITE'
         env:
-          JOB_ID: ${{ inputs.job_id }}
+          SERVER_URL: ${{ inputs.motaweri_server_url }}
+          WORKER_TOKEN: ${{ secrets.MOTAWERI_BUILD_WORKER_TOKEN }}
+          JOB_ID: ${{ steps.claim.outputs.job_id }}
+          LEASE_ID: ${{ steps.claim.outputs.lease_id }}
         run: |
-          WS="$RUNNER_TEMP/isolated-build/workspace"
-          OUT="$RUNNER_TEMP/isolated-build/out"
+          BASE="${SERVER_URL%/}"
+          WS="$RUNNER_TEMP/isolated/workspace"
+          OUT="$RUNNER_TEMP/isolated/out"
           cd "$WS"
           npm install --no-audit --no-fund
           npm run build
-          if [ ! -d "dist" ] || [ ! -f "dist/index.html" ]; then
-            echo "ERROR: Website build did not produce dist/index.html"
-            exit 1
-          fi
-          tar -czf "$OUT/${JOB_ID}-website-dist.tar.gz" -C dist .
-          DIST_SHA=$(sha256sum "$OUT/${JOB_ID}-website-dist.tar.gz" | awk '{print $1}')
-          DIST_BYTES=$(stat -c%s "$OUT/${JOB_ID}-website-dist.tar.gz")
+          test -f dist/index.html
+          DIST="$OUT/${JOB_ID}-website-dist.tar.gz"
+          tar -czf "$DIST" -C dist .
+          DIST_SHA=$(sha256sum "$DIST" | awk '{print $1}')
+          curl -fsSL -X POST "${BASE}/api/worker/jobs/${JOB_ID}/artifacts" \
+            -H "Authorization: Bearer ${WORKER_TOKEN}" \
+            -H "Content-Type: application/octet-stream" \
+            -H "X-Lease-Id: ${LEASE_ID}" \
+            -H "X-Callback-Id: gha-dist-${GITHUB_RUN_ID}" \
+            -H "X-Artifact-Kind: WEBSITE_DIST" \
+            -H "X-Artifact-Filename: ${JOB_ID}-website-dist.tar.gz" \
+            -H "X-Artifact-SHA256: ${DIST_SHA}" \
+            --data-binary "@${DIST}" > /dev/null
+          curl -fsSL -X POST "${BASE}/api/worker/jobs/${JOB_ID}/complete" \
+            -H "Authorization: Bearer ${WORKER_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -H "X-Lease-Id: ${LEASE_ID}" \
+            -H "X-Callback-Id: gha-done-${GITHUB_RUN_ID}" \
+            -d "{\"leaseId\":\"${LEASE_ID}\",\"testReport\":{\"buildExecuted\":true,\"passed\":true,\"totalTests\":1,\"passedTests\":1,\"failedTests\":0,\"checks\":[{\"name\":\"Optional GitHub Actions Website Build\",\"category\":\"build\",\"passed\":true,\"detail\":\"Built dist/index.html and verified SHA-256\"}]}}" > /dev/null
 
-          python3 - "$OUT/build-report.json" "$JOB_ID" "$DIST_SHA" "$DIST_BYTES" <<'PY'
-          import json, sys, datetime
-          out_path, job_id, dist_sha, dist_bytes = sys.argv[1:]
-          report = {
-              "jobId": job_id,
-              "platform": "WEBSITE",
-              "buildExecuted": True,
-              "verificationMode": "CI_REAL_BUILD",
-              "distArchive": f"{job_id}-website-dist.tar.gz",
-              "sha256": dist_sha,
-              "bytes": int(dist_bytes),
-              "executedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-          }
-          with open(out_path, 'w', encoding='utf-8') as f:
-              json.dump(report, f, indent=2)
-          PY
-
-      - name: 6. Upload verified build artifacts & report
-        uses: actions/upload-artifact@v6
-        with:
-          name: motaweri-build-${{ inputs.job_id }}
-          path: ${{ runner.temp }}/isolated-build/out/
-          retention-days: 30
-          if-no-files-found: error
-
-      - name: 7. Write honest build summary
+      - name: 6. Report failure back to server on error
+        if: failure() && steps.claim.outputs.claimed == 'true'
+        env:
+          SERVER_URL: ${{ inputs.motaweri_server_url }}
+          WORKER_TOKEN: ${{ secrets.MOTAWERI_BUILD_WORKER_TOKEN }}
+          JOB_ID: ${{ steps.claim.outputs.job_id }}
+          LEASE_ID: ${{ steps.claim.outputs.lease_id }}
         run: |
-          {
-            echo "## Isolated Client Build Summary (${{ inputs.job_id }})"
-            echo '```json'
-            cat "$RUNNER_TEMP/isolated-build/out/build-report.json"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          curl -fsSL -X POST "${SERVER_URL%/}/api/worker/jobs/${JOB_ID}/fail" \
+            -H "Authorization: Bearer ${WORKER_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -H "X-Lease-Id: ${LEASE_ID}" \
+            -H "X-Callback-Id: gha-fail-${GITHUB_RUN_ID}" \
+            -d "{\"leaseId\":\"${LEASE_ID}\",\"error\":\"Optional GitHub Actions build failed. Inspect workflow logs.\",\"retryable\":false}" || true

@@ -132,8 +132,29 @@ export const TestReportModal: React.FC<TestReportModalProps> = ({ job, onClose }
                 <p className="text-[11px] text-slate-500">
                   {report.sha256Scope === 'SOURCE_ARCHIVE'
                     ? 'محسوبة مباشرةً من ملف أرشيف المصدر الفعلي على القرص (.tar.gz)، وليست بصمة APK.'
-                    : `محسوبة مباشرةً من محتوى الملفات الفعلي (${report.sha256Scope}).`}
+                    : `محسوبة مباشرةً من محتوى الحزمة الفعلية على الخادم (${report.sha256Scope}).`}
                 </p>
+                {(report.apkSigned !== undefined || report.aabSigned !== undefined || report.signingDetails) && (
+                  <div className="pt-2 border-t border-slate-800 text-[11px] text-slate-300 space-y-1">
+                    {report.apkSigned !== null && report.apkSigned !== undefined && (
+                      <div>
+                        APK Signature:{' '}
+                        <span className={report.apkSigned ? 'text-emerald-400 font-bold' : 'text-amber-300 font-bold'}>
+                          {report.apkSigned ? 'SIGNED (verified)' : 'UNSIGNED'}
+                        </span>
+                      </div>
+                    )}
+                    {report.aabSigned !== null && report.aabSigned !== undefined && (
+                      <div>
+                        AAB Signature:{' '}
+                        <span className={report.aabSigned ? 'text-emerald-400 font-bold' : 'text-amber-300 font-bold'}>
+                          {report.aabSigned ? 'SIGNED (verified)' : 'UNSIGNED'}
+                        </span>
+                      </div>
+                    )}
+                    {report.signingDetails && <div className="text-slate-400">{report.signingDetails}</div>}
+                  </div>
+                )}
               </div>
 
               {/* Actual Checks */}
@@ -175,14 +196,14 @@ export const TestReportModal: React.FC<TestReportModalProps> = ({ job, onClose }
               className="bg-slate-950 border border-slate-800 rounded-xl p-4 font-mono text-xs text-slate-300 overflow-x-auto leading-relaxed space-y-1"
               dir="ltr"
             >
-              {report.detailedLogs.map((log, i) => (
+              {[...(report.detailedLogs || []), ...(job.workerLogs || [])].map((log, i) => (
                 <div key={i} className="flex items-start gap-2">
                   <span className="text-slate-600 select-none">{String(i + 1).padStart(2, '0')}:</span>
                   <span
                     className={
                       log.includes('[PASS]')
                         ? 'text-emerald-400 font-bold'
-                        : log.includes('[FAIL]')
+                        : log.includes('[FAIL]') || log.includes('ERROR')
                         ? 'text-red-400 font-bold'
                         : log.includes('[NOTICE]')
                         ? 'text-amber-300'

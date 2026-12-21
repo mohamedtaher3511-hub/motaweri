@@ -1,0 +1,35 @@
+# MOTAWERI Isolated Android Builder Image (JDK 17 + Android SDK + Gradle)
+FROM eclipse-temurin:17-jdk-jammy
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    ANDROID_HOME=/opt/android-sdk \
+    ANDROID_SDK_ROOT=/opt/android-sdk \
+    GRADLE_VERSION=8.9 \
+    CMDLINE_TOOLS_VERSION=11076708 \
+    HOME=/home/builder \
+    GRADLE_USER_HOME=/home/builder/.gradle
+
+ENV PATH="${ANDROID_HOME}/cmdline-tools/latest/bin:${ANDROID_HOME}/platform-tools:${ANDROID_HOME}/build-tools/35.0.0:/opt/gradle/gradle-${GRADLE_VERSION}/bin:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      bash ca-certificates curl unzip zip python3 && \
+    rm -rf /var/lib/apt/lists/* && \
+    mkdir -p "${ANDROID_HOME}/cmdline-tools" /opt/gradle && \
+    curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-${CMDLINE_TOOLS_VERSION}_latest.zip" -o /tmp/cmdline-tools.zip && \
+    unzip -q /tmp/cmdline-tools.zip -d "${ANDROID_HOME}/cmdline-tools" && \
+    mv "${ANDROID_HOME}/cmdline-tools/cmdline-tools" "${ANDROID_HOME}/cmdline-tools/latest" && \
+    rm -f /tmp/cmdline-tools.zip && \
+    curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" -o /tmp/gradle.zip && \
+    unzip -q /tmp/gradle.zip -d /opt/gradle && \
+    rm -f /tmp/gradle.zip && \
+    yes | sdkmanager --licenses > /dev/null 2>&1 && \
+    sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+# Dedicated non-root builder user (UID/GID 1000 matches dockerRunner --user 1000:1000)
+RUN groupadd -g 1000 builder && \
+    useradd -m -u 1000 -g 1000 -s /bin/bash builder && \
+    mkdir -p /workspace /out /home/builder/.gradle && \
+    chown -R 1000:1000 /workspace /out /home/builder
+
+USER 1000:1000
+WORKDIR /workspace

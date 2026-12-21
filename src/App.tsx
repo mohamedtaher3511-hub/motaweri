@@ -279,6 +279,24 @@ export default function App() {
     }
   };
 
+  // Handler: Retry FAILED / PAUSED Job
+  const handleRetryJob = async (jobId: string) => {
+    if (!authToken) return;
+    try {
+      const res = await fetch(`/api/agent/jobs/${jobId}/retry`, {
+        method: 'POST',
+        headers: authHeaders(authToken, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({}),
+      });
+      if (res.ok) {
+        await fetchProjects();
+        await fetchMessages();
+      }
+    } catch (err) {
+      console.error('Failed to retry job:', err);
+    }
+  };
+
   // Handler: Approve Quote
   const handleApproveQuote = async (projectId: string) => {
     if (!authToken) return;
@@ -512,10 +530,10 @@ export default function App() {
             )}
           </div>
 
-          {/* Bottom Banjar Cloud Notice */}
-          <div className="p-3 border-t border-slate-800 bg-slate-950 text-[11px] text-slate-500 flex items-center gap-2">
+          {/* Bottom Self-Hosted Notice */}
+          <div className="p-3 border-t border-slate-800 bg-slate-950 text-[11px] text-slate-400 flex items-center gap-2">
             <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0"></span>
-            <span>بَنْجَر يعمل في خادم سحابي مستقل (Cloud Worker)</span>
+            <span>خادم تنفيذ ذاتي الاستضافة + عامل بناء معزول (Self-Hosted)</span>
           </div>
 
         </aside>
@@ -528,11 +546,14 @@ export default function App() {
                 projects={projects}
                 quotas={quotas}
                 users={users}
+                authToken={authToken}
                 onSelectProject={(p) => {
                   setSelectedProject(p);
                   setOwnerTab('CHAT');
                 }}
                 onTogglePauseJob={handleTogglePauseJob}
+                onRetryJob={handleRetryJob}
+                onViewTestReport={(job) => setViewingTestReportJob(job)}
               />
             </div>
           ) : selectedProject ? (
@@ -549,6 +570,7 @@ export default function App() {
               onViewSpec={(job) => setViewingSpecJob(job)}
               onViewTestReport={(job) => setViewingTestReportJob(job)}
               onTogglePauseJob={handleTogglePauseJob}
+              onRetryJob={handleRetryJob}
               onApproveQuote={handleApproveQuote}
             />
           ) : (

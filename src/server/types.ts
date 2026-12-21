@@ -86,8 +86,10 @@ export interface GenerationMetadata {
   workspaceSha256: string;
 }
 
+export type ArtifactKind = 'SOURCE_ARCHIVE' | 'APK' | 'AAB' | 'WEBSITE_DIST' | 'BUILD_REPORT';
+
 export interface ArtifactRecord {
-  kind: 'SOURCE_ARCHIVE' | 'APK' | 'AAB' | 'WEBSITE_DIST';
+  kind: ArtifactKind;
   fileName: string;
   storagePath: string;
   downloadUrl: string;
@@ -96,6 +98,8 @@ export interface ArtifactRecord {
   sha256: string;
   createdAt: string;
   verifiedBy: string;
+  signed?: boolean;
+  signingDetails?: string;
 }
 
 export interface TestCheckResult {
@@ -108,7 +112,7 @@ export interface TestCheckResult {
 export interface TestResultReport {
   passed: boolean;
   buildExecuted: boolean;
-  verificationMode: 'STATIC_SOURCE_CHECK' | 'LOCAL_REAL_BUILD' | 'CI_REAL_BUILD';
+  verificationMode: 'STATIC_SOURCE_CHECK' | 'LOCAL_REAL_BUILD' | 'WORKER_REAL_BUILD' | 'CI_REAL_BUILD';
   totalTests: number;
   passedTests: number;
   failedTests: number;
@@ -123,10 +127,78 @@ export interface TestResultReport {
   dexMethodCount: number | null;
   targetSdk: number | null;
   minSdk: number | null;
+  apkSigned?: boolean | null;
+  aabSigned?: boolean | null;
+  signingDetails?: string;
   playProtectNote: string;
   checks: TestCheckResult[];
   detailedLogs: string[];
   executedAt: string;
+}
+
+export interface WorkerCapabilities {
+  dockerAvailable: boolean;
+  androidImageAvailable: boolean;
+  websiteImageAvailable: boolean;
+  supportedPlatforms: PlatformType[];
+  hostOs?: string;
+  hostArch?: string;
+  note?: string;
+}
+
+export interface WorkerRecord {
+  id: string;
+  name: string;
+  tokenHash: string;
+  tokenPrefix: string;
+  status: 'ONLINE' | 'OFFLINE' | 'UNAVAILABLE' | 'REVOKED';
+  capabilities: WorkerCapabilities;
+  activeJobId?: string;
+  revoked: boolean;
+  lastSeenAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublicWorkerRecord {
+  id: string;
+  name: string;
+  tokenPrefix: string;
+  status: 'ONLINE' | 'OFFLINE' | 'UNAVAILABLE' | 'REVOKED';
+  capabilities: WorkerCapabilities;
+  activeJobId?: string;
+  revoked: boolean;
+  lastSeenAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BuildLease {
+  workerId: string;
+  workerName: string;
+  leaseId: string;
+  claimedAt: string;
+  expiresAt: string;
+  attempt: number;
+}
+
+export interface BuildLimitsConfig {
+  maxArtifactSizeMb: number;
+  leaseTimeoutSeconds: number;
+  maxBuildAttempts: number;
+  buildTimeoutSeconds: number;
+  maxStorageMb: number;
+}
+
+export interface StorageBreakdown {
+  workspacesBytes: number;
+  artifactsBytes: number;
+  stateFileBytes: number;
+  totalBytes: number;
+  totalMb: number;
+  maxStorageMb: number;
+  activeWorkspacesCount: number;
+  verifiedArtifactsCount: number;
 }
 
 export interface BuildCapabilities {
@@ -178,12 +250,21 @@ export interface ProjectJob {
   sourceArchiveUrl?: string;
   apkDownloadUrl?: string;
   aabDownloadUrl?: string;
+  websiteDistUrl?: string;
+  buildReportUrl?: string;
   previewUrl?: string;
   testReport?: TestResultReport;
+  buildAabRequested?: boolean;
+  buildAttempts?: number;
+  maxBuildAttempts?: number;
+  lease?: BuildLease;
+  workerLogs?: string[];
+  processedCallbackIds?: string[];
   ciRunId?: string;
   ciRunUrl?: string;
   buildEnvironment?: string;
   retryCount?: number;
+  completedAt?: string;
   createdAt: string;
   updatedAt: string;
   error?: string;
@@ -227,6 +308,7 @@ export interface Project {
     releaseDate: string;
     apkUrl?: string;
     aabUrl?: string;
+    websiteDistUrl?: string;
     sourceArchiveUrl?: string;
     sha256?: string;
     changes: string[];

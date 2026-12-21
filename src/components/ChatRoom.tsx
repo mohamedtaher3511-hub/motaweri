@@ -37,6 +37,7 @@ interface ChatRoomProps {
   onViewSpec: (job: ProjectJob) => void;
   onViewTestReport: (job: ProjectJob) => void;
   onTogglePauseJob?: (jobId: string) => Promise<void>;
+  onRetryJob?: (jobId: string) => Promise<void>;
   onApproveQuote?: (projectId: string) => Promise<void>;
 }
 
@@ -53,6 +54,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   onViewSpec,
   onViewTestReport,
   onTogglePauseJob,
+  onRetryJob,
   onApproveQuote,
 }) => {
   const [inputText, setInputText] = useState('');
@@ -114,24 +116,27 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     }
   };
 
-  const handleDownloadSourceArchive = async (archiveUrl: string, jobId: string) => {
+  const handleDownloadAuthenticated = async (downloadUrl: string, fallbackFileName: string) => {
     if (!authToken) return;
     try {
-      const res = await fetch(archiveUrl, {
+      const res = await fetch(downloadUrl, {
         headers: { Authorization: `Bearer ${authToken}` },
       });
       if (!res.ok) return;
+      const disposition = res.headers.get('content-disposition') || '';
+      const match = disposition.match(/filename="?([^"]+)"?/i);
+      const fileName = match?.[1] || fallbackFileName;
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${jobId}_source.tar.gz`;
+      a.download = fileName;
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
     } catch (err) {
-      console.error('Source archive download error:', err);
+      console.error('Authenticated artifact download error:', err);
     }
   };
 
@@ -403,127 +408,167 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 </div>
               )}
 
-              {/* Delivery Card Attachment */}
+              {/* Delivery Card Attachment (Verified Phase 2 Worker Artifacts Only) */}
               {msg.metadata?.type === 'DELIVERY_CARD' && (
                 <div className="mr-12 max-w-2xl bg-gradient-to-br from-emerald-950/30 via-slate-900 to-slate-900 border border-emerald-500/40 rounded-2xl p-5 shadow-2xl space-y-4">
-                  
-                  {/* Delivery Title */}
                   <div className="flex items-center justify-between border-b border-slate-800 pb-3">
                     <div className="flex items-center gap-2.5">
                       <div className="w-8 h-8 rounded-lg bg-emerald-500/20 text-emerald-400 flex items-center justify-center">
                         <CheckCircle className="w-5 h-5" />
                       </div>
                       <div>
-                        <h4 className="font-bold text-sm text-slate-100">تم اكتمال المنتج وجاهز للتسليم الفوري</h4>
-                        <span className="text-[11px] text-emerald-400">تم اجتياز جميع اختبارات Robolectric وLint بنجاح</span>
+                        <h4 className="font-bold text-sm text-slate-100">
+                          اكتمل البناء المعزول والتحقق الفعلي من الحزمة
+                        </h4>
+                        <span className="text-[11px] text-emerald-400">
+                          {msg.metadata.data.workerName ? `العامل: ${msg.metadata.data.workerName}` : 'بناء موثق عبر عامل معزول'}
+                          {typeof msg.metadata.data.totalTests === 'number'
+                            ? ` • الاختبارات: ${msg.metadata.data.passedTests}/${msg.metadata.data.totalTests}`
+                            : ''}
+                        </span>
                       </div>
                     </div>
-                    {msg.metadata.data.apkSizeMb && (
+                    {(msg.metadata.data.sizeMb || msg.metadata.data.apkSizeMb) && (
                       <span className="text-xs font-mono font-bold bg-slate-800 px-2 py-1 rounded text-slate-300">
-                        {msg.metadata.data.apkSizeMb} MB
+                        {msg.metadata.data.sizeMb || msg.metadata.data.apkSizeMb} MB
                       </span>
                     )}
                   </div>
 
-                  {/* Hash & Security info */}
+                  {/* Verified Hash, Timestamp & Honest Signing Info */}
                   {msg.metadata.data.sha256 && (
-                    <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3 text-xs space-y-1">
-                      <div className="flex items-center justify-between text-slate-400">
-                        <span>بصمة التوثيق الرقمي (SHA-256):</span>
-                        <span className="text-emerald-400 font-mono text-[11px] truncate max-w-[280px]">
+                    <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3 text-xs space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-slate-400">
+                        <span>SHA-256 الموثق على الخادم:</span>
+                        <span className="text-emerald-400 font-mono text-[11px] truncate max-w-[280px]" dir="ltr">
                           {msg.metadata.data.sha256}
                         </span>
                       </div>
-                      <div className="flex items-center justify-between text-slate-400">
-                        <span>توقيع الشهادة (Release Keystore):</span>
-                        <span className="text-slate-300 font-medium">مشفر وموقع بـ v1/v2/v3 signatures</span>
-                      </div>
+                      {msg.metadata.data.platform === 'ANDROID' && (
+                        <div className="flex items-center justify-between text-slate-400">
+                          <span>حالة التوقيع:</span>
+                          <span className={msg.metadata.data.apkSigned ? 'text-emerald-300 font-medium' : 'text-amber-300 font-medium'}>
+                            {msg.metadata.data.apkSigned ? 'موقّع (تحقق apksigner)' : 'غير موقّع (Unsigned)'}
+                            {msg.metadata.data.aabDownloadUrl
+                              ? msg.metadata.data.aabSigned
+                                ? ' • AAB موقّع'
+                                : ' • AAB غير موقّع'
+                              : ''}
+                          </span>
+                        </div>
+                      )}
+                      {msg.metadata.data.completedAt && (
+                        <div className="flex items-center justify-between text-slate-400">
+                          <span>وقت التحقق:</span>
+                          <span className="font-mono text-[11px] text-slate-300">
+                            {new Date(msg.metadata.data.completedAt).toLocaleString('ar-EG')}
+                          </span>
+                        </div>
+                      )}
                     </div>
                   )}
 
-                  {/* Download Action Buttons */}
+                  {/* Authenticated Download Buttons */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    
-                    {/* APK Download Button */}
-                    {msg.metadata.data.apkUrl && (
-                      <a
-                        href={msg.metadata.data.apkUrl}
-                        download
+                    {msg.metadata.data.apkDownloadUrl && (
+                      <button
+                        onClick={() =>
+                          handleDownloadAuthenticated(
+                            msg.metadata!.data.apkDownloadUrl,
+                            `${msg.metadata!.data.jobId}-debug.apk`
+                          )
+                        }
                         className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold py-2.5 px-4 rounded-xl text-xs transition flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/20 cursor-pointer"
                       >
                         <Download className="w-4 h-4" />
                         <span>تحميل ملف APK الموثق</span>
-                      </a>
-                    )}
-
-                    {/* AAB Request or Download Button */}
-                    {msg.metadata.data.aabReady ? (
-                      <a
-                        href={msg.metadata.data.aabUrl}
-                        download
-                        className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold py-2.5 px-4 rounded-xl text-xs transition flex items-center justify-center gap-2 shadow-lg shadow-amber-500/20 cursor-pointer"
-                      >
-                        <Download className="w-4 h-4" />
-                        <span>تحميل حزمة AAB لمتجر Play</span>
-                      </a>
-                    ) : (
-                      <button
-                        onClick={() => {
-                          const jId = msg.metadata?.data?.jobId;
-                          if (!jId) return;
-                          setRequestingAab(true);
-                          onRequestAab(jId).finally(() => setRequestingAab(false));
-                        }}
-                        disabled={requestingAab || !msg.metadata?.data?.jobId}
-                        className="bg-slate-800 hover:bg-slate-700 text-amber-400 border border-amber-500/30 font-bold py-2.5 px-4 rounded-xl text-xs transition flex items-center justify-center gap-2 cursor-pointer"
-                      >
-                        {requestingAab ? (
-                          <>
-                            <div className="w-3.5 h-3.5 border-2 border-amber-400 border-t-transparent rounded-full animate-spin"></div>
-                            <span>جارٍ بناء AAB...</span>
-                          </>
-                        ) : (
-                          <>
-                            <Package className="w-4 h-4" />
-                            <span>طلب إنشاء حزمة AAB</span>
-                          </>
-                        )}
                       </button>
                     )}
 
+                    {msg.metadata.data.websiteDistUrl && (
+                      <button
+                        onClick={() =>
+                          handleDownloadAuthenticated(
+                            msg.metadata!.data.websiteDistUrl,
+                            `${msg.metadata!.data.jobId}-website-dist.tar.gz`
+                          )
+                        }
+                        className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold py-2.5 px-4 rounded-xl text-xs transition flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/20 cursor-pointer"
+                      >
+                        <Download className="w-4 h-4" />
+                        <span>تحميل حزمة الموقع (dist.tar.gz)</span>
+                      </button>
+                    )}
+
+                    {msg.metadata.data.aabDownloadUrl ? (
+                      <button
+                        onClick={() =>
+                          handleDownloadAuthenticated(
+                            msg.metadata!.data.aabDownloadUrl,
+                            `${msg.metadata!.data.jobId}-release.aab`
+                          )
+                        }
+                        className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold py-2.5 px-4 rounded-xl text-xs transition flex items-center justify-center gap-2 shadow-lg shadow-amber-500/20 cursor-pointer"
+                      >
+                        <Download className="w-4 h-4" />
+                        <span>
+                          {msg.metadata.data.aabSigned ? 'تحميل حزمة AAB موقّعة' : 'تحميل حزمة AAB (غير موقّعة)'}
+                        </span>
+                      </button>
+                    ) : (
+                      msg.metadata.data.platform === 'ANDROID' && (
+                        <button
+                          onClick={() => {
+                            const jId = msg.metadata?.data?.jobId;
+                            if (!jId) return;
+                            setRequestingAab(true);
+                            onRequestAab(jId).finally(() => setRequestingAab(false));
+                          }}
+                          disabled={requestingAab || !msg.metadata?.data?.jobId}
+                          className="bg-slate-800 hover:bg-slate-700 text-amber-400 border border-amber-500/30 font-bold py-2.5 px-4 rounded-xl text-xs transition flex items-center justify-center gap-2 cursor-pointer"
+                        >
+                          <Package className="w-4 h-4" />
+                          <span>{requestingAab ? 'جارٍ إدراج الطلب...' : 'إدراج بناء AAB في الطابور'}</span>
+                        </button>
+                      )
+                    )}
+
+                    {msg.metadata.data.buildReportUrl && (
+                      <button
+                        onClick={() =>
+                          handleDownloadAuthenticated(
+                            msg.metadata!.data.buildReportUrl,
+                            `${msg.metadata!.data.jobId}-build-report.json`
+                          )
+                        }
+                        className="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-bold py-2.5 px-4 rounded-xl text-xs transition flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <FileCheck className="w-4 h-4" />
+                        <span>تحميل تقرير البناء (JSON)</span>
+                      </button>
+                    )}
                   </div>
 
-                  {/* Test Report & View Buttons */}
+                  {/* Test Report Button */}
                   <div className="flex items-center gap-2 pt-1">
                     <button
                       onClick={() => activeJob && onViewTestReport(activeJob)}
                       className="flex-1 bg-slate-950 hover:bg-slate-800 text-slate-300 border border-slate-800 py-2 rounded-lg text-xs font-medium transition cursor-pointer flex items-center justify-center gap-1.5"
                     >
                       <Layers className="w-3.5 h-3.5 text-sky-400" />
-                      <span>تقرير الفحص وسجلات Robolectric</span>
+                      <span>عرض تقرير الفحص وسجلات العامل</span>
                     </button>
-
-                    {msg.metadata.data.previewUrl && (
-                      <a
-                        href={msg.metadata.data.previewUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="bg-slate-950 hover:bg-slate-800 text-slate-300 border border-slate-800 py-2 px-3 rounded-lg text-xs font-medium transition flex items-center gap-1"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5 text-emerald-400" />
-                        <span>معاينة حية</span>
-                      </a>
-                    )}
                   </div>
 
-                  {/* Play Protect Notice */}
-                  <div className="p-3 bg-amber-500/5 border border-amber-500/20 rounded-xl text-[11px] text-amber-300/80 leading-relaxed flex items-start gap-2">
-                    <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
-                    <span>
-                      <strong>تنبيه شفاف:</strong> عند تثبيت ملف الـ APK يدوياً (Sideloading)، قد يُظهر هاتف الأندرويد رسالة Play Protect لتأكيد المطور. هذا إجراء وقائي طبيعي من جوجل للملفات المحملة من خارج المتجر؛ الحزمة مفحوصة ونظيفة بالكامل.
-                    </span>
-                  </div>
-
+                  {msg.metadata.data.platform === 'ANDROID' && (
+                    <div className="p-3 bg-amber-500/5 border border-amber-500/20 rounded-xl text-[11px] text-amber-300/80 leading-relaxed flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
+                      <span>
+                        {msg.metadata.data.signingDetails ||
+                          'ملفات البناء التجريبية تُوقَّع بمفتاح تطوير مؤقت. لنشر التطبيق على Google Play يجب توقيع الإصدار بمفتاح المالك الخاص خارج المستودع.'}
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -576,7 +621,12 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     {msg.metadata.data.sourceArchiveUrl && (
                       <button
-                        onClick={() => handleDownloadSourceArchive(msg.metadata!.data.sourceArchiveUrl, msg.metadata!.data.jobId)}
+                        onClick={() =>
+                          handleDownloadAuthenticated(
+                            msg.metadata!.data.sourceArchiveUrl,
+                            `${msg.metadata!.data.jobId}_source.tar.gz`
+                          )
+                        }
                         className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold py-2.5 px-4 rounded-xl text-xs transition flex items-center justify-center gap-2 cursor-pointer"
                       >
                         <Download className="w-4 h-4" />
@@ -612,15 +662,28 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     <AlertTriangle className="w-5 h-5" />
                     <span>تعذر إكمال المهمة — لم يتم إنشاء روابط تنزيل</span>
                   </div>
-                  <p className="text-xs text-red-200/90 leading-relaxed">{msg.metadata.data.reason}</p>
-                  {msg.metadata.data.testReport && (
-                    <button
-                      onClick={() => activeJob && onViewTestReport(activeJob)}
-                      className="bg-slate-950 hover:bg-slate-800 text-slate-200 border border-slate-700 py-2 px-3 rounded-lg text-xs font-medium transition cursor-pointer"
-                    >
-                      عرض تفاصيل الفحوصات الفاشلة
-                    </button>
-                  )}
+                  <p className="text-xs text-red-200/90 leading-relaxed">
+                    {msg.metadata.data.error || msg.metadata.data.reason}
+                  </p>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {msg.metadata.data.testReport && (
+                      <button
+                        onClick={() => activeJob && onViewTestReport(activeJob)}
+                        className="bg-slate-950 hover:bg-slate-800 text-slate-200 border border-slate-700 py-2 px-3 rounded-lg text-xs font-medium transition cursor-pointer"
+                      >
+                        عرض تفاصيل الفحوصات الفاشلة
+                      </button>
+                    )}
+                    {onRetryJob && msg.metadata.data.jobId && (
+                      <button
+                        onClick={() => void onRetryJob(msg.metadata!.data.jobId)}
+                        className="bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/30 py-2 px-3 rounded-lg text-xs font-medium transition cursor-pointer flex items-center gap-1.5"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>إعادة المحاولة</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
 
