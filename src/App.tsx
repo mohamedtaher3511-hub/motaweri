@@ -119,12 +119,22 @@ export default function App() {
   };
 
   // 2. Fetch Projects whenever currentUser / authToken changes
-  const fetchProjects = async () => {
+  const fetchProjects = async (signal?: AbortSignal) => {
     if (!currentUser || !authToken) return;
     try {
       const res = await fetch('/api/projects', {
         headers: authHeaders(authToken),
+        signal,
       });
+      if (res.status === 401) {
+        if (!currentUser.requiresPasscode) {
+          void loginAsUser(currentUser);
+        } else {
+          setAuthToken(null);
+          setPendingOwnerUser(currentUser);
+        }
+        return;
+      }
       if (res.ok) {
         const projs = await parseJsonIfValid<Project[]>(res);
         if (!projs) return;
@@ -138,17 +148,23 @@ export default function App() {
           setSelectedProject(null);
         }
       }
-    } catch (err) {
-      console.error('Error fetching projects:', err);
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || err instanceof TypeError) {
+        // Ignore aborts and transient network/server-restart blips during background fetches
+        return;
+      }
+      console.warn('Warning fetching projects:', err?.message || err);
     }
   };
 
   useEffect(() => {
-    fetchProjects();
+    const controller = new AbortController();
+    void fetchProjects(controller.signal);
+    return () => controller.abort();
   }, [currentUser?.id, authToken]);
 
-  // 3. Fetch Messages for selected project
-  const fetchMessages = async () => {
+  // 3. Fetch Messages for selected project (overlap-safe, abort-safe, resilient to brief server restarts)
+  const fetchMessages = async (signal?: AbortSignal) => {
     if (!selectedProject || !currentUser || !authToken) {
       setMessages([]);
       return;
@@ -156,22 +172,54 @@ export default function App() {
     try {
       const res = await fetch(`/api/projects/${selectedProject.id}/messages`, {
         headers: authHeaders(authToken),
+        signal,
       });
+      if (res.status === 401) {
+        if (!currentUser.requiresPasscode) {
+          void loginAsUser(currentUser);
+        } else {
+          setAuthToken(null);
+          setPendingOwnerUser(currentUser);
+        }
+        return;
+      }
       if (res.ok) {
         const list = await parseJsonIfValid<ChatMessage[]>(res);
         if (list) {
           setMessages(list);
         }
       }
-    } catch (err) {
-      console.error('Error fetching messages:', err);
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || err instanceof TypeError) {
+        // Ignore aborts and transient network/server-restart blips; next poll will retry automatically
+        return;
+      }
+      console.warn('Warning fetching messages:', err?.message || err);
     }
   };
 
   useEffect(() => {
-    fetchMessages();
-    const interval = setInterval(fetchMessages, 3000);
-    return () => clearInterval(interval);
+    let active = true;
+    let inFlight = false;
+    const controller = new AbortController();
+
+    const poll = async () => {
+      if (!active || inFlight || document.visibilityState === 'hidden') return;
+      inFlight = true;
+      try {
+        await fetchMessages(controller.signal);
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    void poll();
+    const interval = setInterval(() => void poll(), 3000);
+    return () => {
+      active = false;
+      controller.abort();
+      clearInterval(interval);
+    };
   }, [selectedProject?.id, currentUser?.id, authToken]);
 
   // Handler: Send Message

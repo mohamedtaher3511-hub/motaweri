@@ -65,29 +65,42 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [requestingAab, setRequestingAab] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
-  // Poll current job if running
+  // Poll current job if running (overlap-safe, abort-safe, resilient to brief server restarts)
   useEffect(() => {
-    let interval: any = null;
+    let active = true;
+    let inFlight = false;
+    const controller = new AbortController();
 
     const fetchJob = async () => {
-      if (!project.currentJobId || !authToken) return;
+      if (!active || inFlight || !project.currentJobId || !authToken || document.visibilityState === 'hidden') return;
+      inFlight = true;
       try {
         const res = await fetch(`/api/agent/jobs/${project.currentJobId}`, {
           headers: { Authorization: `Bearer ${authToken}` },
+          signal: controller.signal,
         });
         const contentType = res.headers.get('content-type') || '';
         if (res.ok && contentType.includes('application/json')) {
           const data: ProjectJob = await res.json();
-          setActiveJob(data);
+          if (active) setActiveJob(data);
         }
-      } catch (err) {
-        console.error('Job polling error:', err);
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || err instanceof TypeError) {
+          return;
+        }
+        console.warn('Job polling warning:', err?.message || err);
+      } finally {
+        inFlight = false;
       }
     };
 
-    fetchJob();
-    interval = setInterval(fetchJob, 2000);
-    return () => clearInterval(interval);
+    void fetchJob();
+    const interval = setInterval(() => void fetchJob(), 2000);
+    return () => {
+      active = false;
+      controller.abort();
+      clearInterval(interval);
+    };
   }, [project.currentJobId, currentUser.id, authToken]);
 
   // Scroll to bottom on messages update

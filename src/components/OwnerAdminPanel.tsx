@@ -109,8 +109,11 @@ export const OwnerAdminPanel: React.FC<OwnerAdminPanelProps> = ({
           setLimitsDraft((prev) => prev || hData.buildLimits);
         }
       }
-    } catch (err) {
-      console.error('Failed to load owner admin data:', err);
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || err instanceof TypeError) {
+        return;
+      }
+      console.warn('Warning loading owner admin data:', err?.message || err);
     } finally {
       setLoading(false);
     }
