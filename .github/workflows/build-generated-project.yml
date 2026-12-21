@@ -1,0 +1,254 @@
+name: Build Isolated Generated Client Project
+
+# Builds a single generated client project (Android APK/AAB or React/Vite Website)
+# inside an isolated workspace directory using ONLY a verified source archive URL
+# or checked-out artifact directory. No Gemini keys or platform secrets are injected
+# into the generated application source code or build artifacts.
+
+on:
+  workflow_dispatch:
+    inputs:
+      project_id:
+        description: 'Client project identifier (alphanumeric, _ and - only)'
+        required: true
+        type: string
+      job_id:
+        description: 'MOTAWERI job identifier (alphanumeric, _ and - only)'
+        required: true
+        type: string
+      platform:
+        description: 'Target platform'
+        required: true
+        type: choice
+        options:
+          - ANDROID
+          - WEBSITE
+      build_aab:
+        description: 'Also build Android App Bundle (AAB) when platform is ANDROID'
+        required: false
+        default: false
+        type: boolean
+      source_archive_url:
+        description: 'HTTPS URL to the verified source .tar.gz archive (from MOTAWERI server)'
+        required: true
+        type: string
+      expected_sha256:
+        description: 'Expected SHA-256 hex checksum of the downloaded source archive'
+        required: true
+        type: string
+
+jobs:
+  build-isolated-project:
+    name: Build ${{ inputs.platform }} (${{ inputs.job_id }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+
+    steps:
+      - name: 1. Validate inputs strictly
+        env:
+          PROJECT_ID: ${{ inputs.project_id }}
+          JOB_ID: ${{ inputs.job_id }}
+          EXPECTED_SHA: ${{ inputs.expected_sha256 }}
+          ARCHIVE_URL: ${{ inputs.source_archive_url }}
+        run: |
+          if ! [[ "$PROJECT_ID" =~ ^[a-zA-Z0-9_-]{3,80}$ ]]; then
+            echo "ERROR: Invalid project_id format"
+            exit 1
+          fi
+          if ! [[ "$JOB_ID" =~ ^[a-zA-Z0-9_-]{3,80}$ ]]; then
+            echo "ERROR: Invalid job_id format"
+            exit 1
+          fi
+          if ! [[ "$EXPECTED_SHA" =~ ^[a-fA-F0-9]{64}$ ]]; then
+            echo "ERROR: expected_sha256 must be a 64-character hex string"
+            exit 1
+          fi
+          if ! [[ "$ARCHIVE_URL" =~ ^https:// ]]; then
+            echo "ERROR: source_archive_url must use HTTPS"
+            exit 1
+          fi
+
+      - name: 2. Download source archive & verify SHA-256
+        env:
+          ARCHIVE_URL: ${{ inputs.source_archive_url }}
+          EXPECTED_SHA: ${{ inputs.expected_sha256 }}
+          ARCHIVE_TOKEN: ${{ secrets.MOTAWERI_BUILD_WORKER_TOKEN }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/isolated-build/workspace" "$RUNNER_TEMP/isolated-build/out"
+          ARCHIVE_FILE="$RUNNER_TEMP/isolated-build/source.tar.gz"
+          if [ -n "$ARCHIVE_TOKEN" ]; then
+            curl -fsSL --proto '=https' -H "Authorization: Bearer ${ARCHIVE_TOKEN}" "$ARCHIVE_URL" -o "$ARCHIVE_FILE"
+          else
+            curl -fsSL --proto '=https' "$ARCHIVE_URL" -o "$ARCHIVE_FILE"
+          fi
+          ACTUAL_SHA=$(sha256sum "$ARCHIVE_FILE" | awk '{print $1}')
+          echo "Expected SHA-256: $EXPECTED_SHA"
+          echo "Actual   SHA-256: $ACTUAL_SHA"
+          if [ "${ACTUAL_SHA,,}" != "${EXPECTED_SHA,,}" ]; then
+            echo "ERROR: Archive SHA-256 mismatch!"
+            exit 1
+          fi
+
+      - name: 3. Safely validate & extract archive (block path traversal & symlinks)
+        run: |
+          ARCHIVE_FILE="$RUNNER_TEMP/isolated-build/source.tar.gz"
+          DEST="$RUNNER_TEMP/isolated-build/workspace"
+          python3 - "$ARCHIVE_FILE" "$DEST" <<'PY'
+          import os, sys, tarfile
+
+          archive_path, dest_dir = sys.argv[1], os.path.realpath(sys.argv[2])
+          with tarfile.open(archive_path, 'r:gz') as tf:
+              for member in tf.getmembers():
+                  if member.issym() or member.islnk() or member.isdev():
+                      raise SystemExit(f"Blocked unsafe tar entry type: {member.name}")
+                  name = member.name.lstrip('./')
+                  if name.startswith('/') or '..' in name.split('/'):
+                      raise SystemExit(f"Blocked path traversal entry: {member.name}")
+                  target = os.path.realpath(os.path.join(dest_dir, member.name))
+                  if target != dest_dir and not target.startswith(dest_dir + os.sep):
+                      raise SystemExit(f"Blocked archive escape: {member.name}")
+              tf.extractall(dest_dir)
+          print("Archive validated and extracted safely.")
+          PY
+
+      # ---------- ANDROID ISOLATED BUILD ----------
+      - name: 4a. Set up JDK 17 (Android)
+        if: inputs.platform == 'ANDROID'
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: 4b. Set up Android SDK (Android)
+        if: inputs.platform == 'ANDROID'
+        uses: android-actions/setup-android@v4
+
+      - name: 4c. Set up Gradle (Android)
+        if: inputs.platform == 'ANDROID'
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: 4d. Install SDK packages & run Gradle unit tests, lint, APK/AAB (Android)
+        if: inputs.platform == 'ANDROID'
+        env:
+          BUILD_AAB: ${{ inputs.build_aab }}
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          WS="$RUNNER_TEMP/isolated-build/workspace"
+          OUT="$RUNNER_TEMP/isolated-build/out"
+          cd "$WS"
+
+          gradle --no-daemon testDebugUnitTest lintDebug assembleDebug
+
+          APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK_SRC" ]; then
+            echo "ERROR: APK output not produced"
+            exit 1
+          fi
+          cp "$APK_SRC" "$OUT/${JOB_ID}-debug.apk"
+          "${ANDROID_HOME}/build-tools/35.0.0/apksigner" verify --verbose "$OUT/${JOB_ID}-debug.apk"
+          APK_SHA=$(sha256sum "$OUT/${JOB_ID}-debug.apk" | awk '{print $1}')
+          APK_BYTES=$(stat -c%s "$OUT/${JOB_ID}-debug.apk")
+
+          AAB_SHA=""
+          AAB_BYTES=0
+          if [ "$BUILD_AAB" = "true" ]; then
+            gradle --no-daemon bundleRelease
+            AAB_SRC="app/build/outputs/bundle/release/app-release.aab"
+            if [ ! -f "$AAB_SRC" ]; then
+              echo "ERROR: AAB output not produced"
+              exit 1
+            fi
+            cp "$AAB_SRC" "$OUT/${JOB_ID}-release.aab"
+            AAB_SHA=$(sha256sum "$OUT/${JOB_ID}-release.aab" | awk '{print $1}')
+            AAB_BYTES=$(stat -c%s "$OUT/${JOB_ID}-release.aab")
+          fi
+
+          if [ -d "app/build/test-results/testDebugUnitTest" ]; then
+            cp -r app/build/test-results/testDebugUnitTest "$OUT/test-results"
+          fi
+          if [ -f "app/build/reports/lint-results-debug.html" ]; then
+            cp app/build/reports/lint-results-debug.html "$OUT/lint-results-debug.html"
+          fi
+
+          python3 - "$OUT/build-report.json" "$JOB_ID" "$APK_SHA" "$APK_BYTES" "$AAB_SHA" "$AAB_BYTES" <<'PY'
+          import json, sys, datetime
+          out_path, job_id, apk_sha, apk_bytes, aab_sha, aab_bytes = sys.argv[1:]
+          report = {
+              "jobId": job_id,
+              "platform": "ANDROID",
+              "buildExecuted": True,
+              "verificationMode": "CI_REAL_BUILD",
+              "apkFile": f"{job_id}-debug.apk",
+              "apkSha256": apk_sha,
+              "apkBytes": int(apk_bytes),
+              "aabFile": f"{job_id}-release.aab" if aab_sha else None,
+              "aabSha256": aab_sha or None,
+              "aabBytes": int(aab_bytes) if aab_sha else None,
+              "executedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          }
+          with open(out_path, 'w', encoding='utf-8') as f:
+              json.dump(report, f, indent=2)
+          PY
+
+      # ---------- WEBSITE ISOLATED BUILD ----------
+      - name: 5a. Set up Node.js 22 (Website)
+        if: inputs.platform == 'WEBSITE'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 5b. Install dependencies, type-check & build Website
+        if: inputs.platform == 'WEBSITE'
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          WS="$RUNNER_TEMP/isolated-build/workspace"
+          OUT="$RUNNER_TEMP/isolated-build/out"
+          cd "$WS"
+          npm install --no-audit --no-fund
+          npm run build
+          if [ ! -d "dist" ] || [ ! -f "dist/index.html" ]; then
+            echo "ERROR: Website build did not produce dist/index.html"
+            exit 1
+          fi
+          tar -czf "$OUT/${JOB_ID}-website-dist.tar.gz" -C dist .
+          DIST_SHA=$(sha256sum "$OUT/${JOB_ID}-website-dist.tar.gz" | awk '{print $1}')
+          DIST_BYTES=$(stat -c%s "$OUT/${JOB_ID}-website-dist.tar.gz")
+
+          python3 - "$OUT/build-report.json" "$JOB_ID" "$DIST_SHA" "$DIST_BYTES" <<'PY'
+          import json, sys, datetime
+          out_path, job_id, dist_sha, dist_bytes = sys.argv[1:]
+          report = {
+              "jobId": job_id,
+              "platform": "WEBSITE",
+              "buildExecuted": True,
+              "verificationMode": "CI_REAL_BUILD",
+              "distArchive": f"{job_id}-website-dist.tar.gz",
+              "sha256": dist_sha,
+              "bytes": int(dist_bytes),
+              "executedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          }
+          with open(out_path, 'w', encoding='utf-8') as f:
+              json.dump(report, f, indent=2)
+          PY
+
+      - name: 6. Upload verified build artifacts & report
+        uses: actions/upload-artifact@v6
+        with:
+          name: motaweri-build-${{ inputs.job_id }}
+          path: ${{ runner.temp }}/isolated-build/out/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: 7. Write honest build summary
+        run: |
+          {
+            echo "## Isolated Client Build Summary (${{ inputs.job_id }})"
+            echo '```json'
+            cat "$RUNNER_TEMP/isolated-build/out/build-report.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

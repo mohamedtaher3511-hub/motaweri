@@ -1,506 +1,764 @@
-import { GoogleGenAI } from '@google/genai';
-import { ConsultationQuestion, ProjectSpec, GeneratedFile, PlatformType, ProjectJob } from './types.ts';
+import {
+  ConsultationQuestion,
+  GeneratedFile,
+  GenerationMetadata,
+  GenerationOrigin,
+  PlatformType,
+  ProjectJob,
+  ProjectSpec,
+} from './types.ts';
 import { store } from './store.ts';
 import { BuildEngine } from './buildEngine.ts';
+import { BanjarAiProvider, createConfiguredAiProvider } from './aiProvider.ts';
+import {
+  buildAndroidFallbackProject,
+  buildWebsiteFallbackProject,
+} from './projectTemplates.ts';
+import {
+  detectLanguageFromPath,
+  extractSdkVersion,
+  sanitizeAndroidPackageName,
+  scanContentForSecrets,
+  sha256Hex,
+  validateSafeProjectPath,
+} from './security.ts';
+
+const CONSULTATION_SCHEMA = {
+  type: 'array',
+  items: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' },
+      question: { type: 'string' },
+      category: { type: 'string', enum: ['features', 'design', 'architecture', 'monetization'] },
+      options: { type: 'array', items: { type: 'string' } },
+    },
+    required: ['id', 'question', 'category', 'options'],
+  },
+};
+
+const SPEC_SCHEMA = {
+  type: 'object',
+  properties: {
+    appName: { type: 'string' },
+    packageName: { type: 'string' },
+    targetPlatform: { type: 'string', enum: ['ANDROID', 'WEBSITE'] },
+    minAndroidVersion: { type: 'string' },
+    targetAndroidVersion: { type: 'string' },
+    minSdkLevel: { type: 'integer' },
+    targetSdkLevel: { type: 'integer' },
+    summary: { type: 'string' },
+    features: { type: 'array', items: { type: 'string' } },
+    architecture: { type: 'string' },
+    uiScreens: { type: 'array', items: { type: 'string' } },
+    dependencies: { type: 'array', items: { type: 'string' } },
+    securityNote: { type: 'string' },
+    playProtectNote: { type: 'string' },
+    estimatedBuildMinutes: { type: 'integer' },
+  },
+  required: ['appName', 'packageName', 'targetPlatform', 'summary', 'features', 'architecture', 'uiScreens'],
+};
+
+const GENERATED_PROJECT_SCHEMA = {
+  type: 'object',
+  properties: {
+    files: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          language: { type: 'string' },
+          content: { type: 'string' },
+        },
+        required: ['path', 'language', 'content'],
+      },
+    },
+  },
+  required: ['files'],
+};
+
+export interface CodeGenerationOptions {
+  providerOverride?: BanjarAiProvider;
+  allowFallback?: boolean;
+}
+
+export interface CodeGenerationResult {
+  files: GeneratedFile[];
+  metadata: GenerationMetadata;
+}
+
+function buildFallbackConsultation(platform: PlatformType): ConsultationQuestion[] {
+  if (platform === 'ANDROID') {
+    return [
+      {
+        id: 'q1',
+        question: 'ما هو النمط التصميمي المفضل لواجهات التطبيق؟',
+        category: 'design',
+        options: [
+          'تصميم عصري داكن (Dark Material 3)',
+          'تصميم نظيف فاتح (Clean Minimal Material 3)',
+          'تصميم بألوان هوية العلامة التجارية',
+        ],
+      },
+      {
+        id: 'q2',
+        question: 'كيف ترغب في معالجة البيانات عند انقطاع الاتصال بالإنترنت؟',
+        category: 'architecture',
+        options: [
+          'تخزين محلي داخل الجهاز (Offline First)',
+          'تخزين مؤقت للبيانات في الذاكرة فقط',
+          'عرض حالة انقطاع الاتصال بوضوح',
+        ],
+      },
+      {
+        id: 'q3',
+        question: 'ما هي آلية التنبيهات المطلوبة؟',
+        category: 'features',
+        options: [
+          'إشعارات محلية داخل الجهاز',
+          'بدون إشعارات في الإصدار الأول',
+        ],
+      },
+    ];
+  }
+
+  return [
+    {
+      id: 'q1',
+      question: 'ما هو النمط اللوني الأنسب للموقع؟',
+      category: 'design',
+      options: [
+        'الوضع الليلي عالي التباين',
+        'الوضع الفاتح النظيف',
+        'دعم التبديل بين الفاتح والداكن',
+      ],
+    },
+    {
+      id: 'q2',
+      question: 'ما نوع هيكل الموقع المطلوب؟',
+      category: 'architecture',
+      options: [
+        'موقع صفحة واحدة متجاوب وسريع',
+        'لوحة تحكم متعددة الأقسام والتبويبات',
+      ],
+    },
+    {
+      id: 'q3',
+      question: 'كيف ترغب في حفظ تفضيلات المستخدم؟',
+      category: 'features',
+      options: [
+        'تخزين محلي في المتصفح (localStorage)',
+        'بدون تخزين دائم في هذا الإصدار',
+      ],
+    },
+  ];
+}
+
+function buildFallbackSpec(
+  idea: string,
+  platform: PlatformType,
+  answers: Record<string, string>
+): ProjectSpec {
+  const appName = (idea || '').trim().slice(0, 40) || (platform === 'ANDROID' ? 'تطبيق مُطوّري' : 'موقع مُطوّري');
+  const asciiSlug = appName
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '')
+    .slice(0, 15);
+  const packageName = sanitizeAndroidPackageName(`com.motaweri.${asciiSlug || 'clientapp'}`);
+  const answerSummary = Object.values(answers || {}).filter(Boolean).join(' • ');
+
+  return {
+    appName,
+    packageName,
+    targetPlatform: platform,
+    minAndroidVersion: 'Android 5.0 (API 21)',
+    targetAndroidVersion: 'Android 15 (API 35)',
+    minSdkLevel: 21,
+    targetSdkLevel: 35,
+    summary: `مشروع ${platform === 'ANDROID' ? 'Android' : 'ويب'} مبني وفق الفكرة: ${idea}${answerSummary ? ` (${answerSummary})` : ''}`,
+    features: [
+      'واجهات مستخدم عربية RTL متجاوبة',
+      'فصل واضح بين الواجهات والبيانات',
+      'خلو الكود من أي مفاتيح API أو أسرار',
+      platform === 'ANDROID'
+        ? 'دعم Kotlin وJetpack Compose وMaterial 3'
+        : 'بنية React وTypeScript وVite جاهزة للبناء',
+    ],
+    architecture:
+      platform === 'ANDROID'
+        ? 'Kotlin + Jetpack Compose + Material 3'
+        : 'React + TypeScript + Vite',
+    uiScreens:
+      platform === 'ANDROID'
+        ? ['الرئيسية (HomeScreen)', 'قائمة المميزات', 'التفاصيل']
+        : ['الرئيسية', 'المميزات', 'الأقسام'],
+    dependencies:
+      platform === 'ANDROID'
+        ? ['androidx.core:core-ktx', 'androidx.activity:activity-compose', 'androidx.compose.material3']
+        : ['react', 'react-dom', 'vite', 'typescript'],
+    securityNote: 'لا يتم تضمين أي مفاتيح API أو أسرار داخل الكود الناتج، مع فحص المسارات النسبية لمنع الخروج من مساحة العمل.',
+    playProtectNote: 'لم يُبنَ ملف APK بعد. قد يظهر تحذير Play Protect الروتيني عند التثبيت اليدوي (Sideload) بعد البناء الفعلي.',
+    estimatedBuildMinutes: platform === 'ANDROID' ? 4 : 1,
+    generationOrigin: 'fallback',
+    generationModel: 'fallback-template',
+  };
+}
+
+function validateGeneratedFilesPayload(
+  rawPayload: any,
+  origin: GenerationOrigin
+): { accepted: GeneratedFile[]; rejectedPaths: string[]; secretFindings: string[] } {
+  const accepted: GeneratedFile[] = [];
+  const rejectedPaths: string[] = [];
+  const secretFindings: string[] = [];
+  const seenPaths = new Set<string>();
+
+  if (!rawPayload || !Array.isArray(rawPayload.files)) {
+    throw new Error('Generated code payload must be a JSON object with a "files" array');
+  }
+
+  for (const item of rawPayload.files) {
+    if (!item || typeof item !== 'object') {
+      rejectedPaths.push('<non-object-entry>');
+      continue;
+    }
+    const rawPath = typeof item.path === 'string' ? item.path : '';
+    const content = typeof item.content === 'string' ? item.content : null;
+    if (content === null || !rawPath) {
+      rejectedPaths.push(rawPath || '<missing-path-or-content>');
+      continue;
+    }
+
+    const pathCheck = validateSafeProjectPath(rawPath);
+    if (!pathCheck.valid || !pathCheck.normalizedPath) {
+      rejectedPaths.push(`${rawPath} (${pathCheck.reason})`);
+      continue;
+    }
+
+    const normalizedPath = pathCheck.normalizedPath;
+    if (seenPaths.has(normalizedPath)) {
+      continue;
+    }
+
+    const secrets = scanContentForSecrets(normalizedPath, content);
+    if (secrets.length > 0) {
+      secretFindings.push(...secrets);
+      rejectedPaths.push(`${normalizedPath} (hardcoded secret detected)`);
+      continue;
+    }
+
+    const finalContent = content.endsWith('\n') ? content : `${content}\n`;
+    const language =
+      typeof item.language === 'string' && item.language.trim()
+        ? item.language.trim().toLowerCase()
+        : detectLanguageFromPath(normalizedPath);
+
+    seenPaths.add(normalizedPath);
+    accepted.push({
+      path: normalizedPath,
+      language,
+      content: finalContent,
+      size: Buffer.byteLength(finalContent, 'utf8'),
+      sha256: sha256Hex(finalContent),
+      origin,
+    });
+  }
+
+  return { accepted, rejectedPaths, secretFindings };
+}
 
 export class BanjarAgent {
-  private static getAiClient(): GoogleGenAI | null {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-      return null;
-    }
-    try {
-      return new GoogleGenAI();
-    } catch {
-      return null;
-    }
-  }
+  private static readonly activeJobRuns = new Set<string>();
 
-  /**
-   * Phase 1: Pre-build consultation questions generator
-   */
   static async generateConsultationQuestions(
     idea: string,
-    platform: PlatformType
-  ): Promise<ConsultationQuestion[]> {
-    const ai = this.getAiClient();
-    if (ai) {
+    platform: PlatformType,
+    providerOverride?: BanjarAiProvider
+  ): Promise<{ questions: ConsultationQuestion[]; origin: GenerationOrigin; model: string }> {
+    const provider = providerOverride || createConfiguredAiProvider();
+    if (provider.status.configured) {
       try {
-        store.recordGeminiCall(600);
-        const prompt = `أنت المهندس المعماري ووكيل البرمجة المستقل "بَنْجَر" (BANJAR) في منصة مُطوّري.
-فكرة المشروع المقدمة: "${idea}"
-المنصة المستهدفة: ${platform === 'ANDROID' ? 'تطبيق Android' : 'موقع ويب'}
-المطلوب: توليد 3 أسئلة استشارية أساسية وحاسمة قبل كتابة الكود للاتفاق مع العميل على خيارات التصميم والمعمارية وطريقة العمل أوفلاين.
-أجب بتنسيق JSON فقط كمصفوفة من العناصر بالتنسيق التالي:
-[
-  {
-    "id": "q1",
-    "question": "نص السؤال بوضوح",
-    "category": "features" | "design" | "architecture" | "monetization",
-    "options": ["خيار 1", "خيار 2", "خيار 3"]
-  }
-]`;
-
-        const response = await ai.models.generateContent({
-          model: 'gemini-2.5-flash',
-          contents: prompt,
-          config: {
-            responseMimeType: 'application/json',
-          },
+        const result = await provider.generateJson<ConsultationQuestion[]>({
+          systemInstruction:
+            'أنت المهندس المعماري بَنْجَر (BANJAR) في منصة مُطوّري. أجب دائماً بصيغة JSON مطابقة للمخطط فقط دون أي شرح إضافي.',
+          prompt: `فكرة المشروع: "${idea}"
+المنصة المستهدفة: ${platform === 'ANDROID' ? 'تطبيق Android (Kotlin + Jetpack Compose)' : 'موقع ويب (React + TypeScript + Vite)'}
+المطلوب: توليد 3 أسئلة استشارية دقيقة ومحددة لهذه الفكرة قبل كتابة الكود (التصميم، المعمارية، الميزات).`,
+          schema: CONSULTATION_SCHEMA,
+          thinkingLevel: 'low',
         });
 
-        const jsonText = response.text?.trim() || '';
-        const parsed = JSON.parse(jsonText);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed;
+        if (provider.status.provider === 'gemini') {
+          store.recordGeminiCall(result.estimatedTokens);
+        }
+
+        if (Array.isArray(result.data) && result.data.length > 0) {
+          const valid = result.data.filter(
+            (q) => q && typeof q.id === 'string' && typeof q.question === 'string' && Array.isArray(q.options) && q.options.length >= 2
+          );
+          if (valid.length > 0) {
+            return {
+              questions: valid.slice(0, 5),
+              origin: result.provider,
+              model: result.model,
+            };
+          }
         }
       } catch (err) {
-        console.warn('Gemini consultation generation fallback:', err);
+        console.warn('[BANJAR] Consultation AI call failed, using explicit fallback:', err);
       }
     }
 
-    // High quality domain fallback
-    if (platform === 'ANDROID') {
-      return [
-        {
-          id: 'q1',
-          question: 'ما هو النمط التصميمي المفضل لواجهات التطبيق؟',
-          category: 'design',
-          options: [
-            'تصميم عصري داكن (Dark Modern Glassmorphism)',
-            'تصميم نظيف فاتح (Clean Minimal Material 3)',
-            'تصميم ألوان الهوية التلقائي مع دعم Dynamic Theming',
-          ],
-        },
-        {
-          id: 'q2',
-          question: 'كيف ترغب في معالجة البيانات عند انقطاع الاتصال بالإنترنت (Offline Mode)؟',
-          category: 'architecture',
-          options: [
-            'تخزين محلي ذكي (Room Database / Offline First مع مزامنة لاحقة)',
-            'تخزين مؤقت للذاكرة السريعة فقط (In-Memory Cache)',
-            'تنبيه المستخدم بضرورة توفر الاتصال فقط',
-          ],
-        },
-        {
-          id: 'q3',
-          question: 'ما هي آلية التنبيهات والإشعارات التي ترغب بتضمينها؟',
-          category: 'features',
-          options: [
-            'نظام إشعارات محلية ودورية مجدولة (Local & Periodic Alarms)',
-            'إشعارات سحابية لحظية (Firebase Cloud Messaging)',
-            'بدون إشعارات في هذا الإصدار',
-          ],
-        },
-      ];
-    } else {
-      return [
-        {
-          id: 'q1',
-          question: 'ما هو النمط اللوني الأنسب للوحة الموقع؟',
-          category: 'design',
-          options: [
-            'الوضع الليلي عالي التباين (High Contrast Dark Theme)',
-            'الوضع الفاتح البسيط مع تركيز على القراءة والوضوح',
-            'دعم التبديل التلقائي بين الفاتح والداكن',
-          ],
-        },
-        {
-          id: 'q2',
-          question: 'ما هي استراتيجية سرعة التحميل وتهيئة محركات البحث (SEO)؟',
-          category: 'architecture',
-          options: [
-            'تطبيق صفحة واحدة سريع جداً مع وسوم OpenGraph وTwitter Cards كاملة',
-            'لوحة تفاعلية داخلية بدون أرشفة عامة',
-          ],
-        },
-        {
-          id: 'q3',
-          question: 'ما هي وسيلة حفظ تفضيلات الزوار؟',
-          category: 'features',
-          options: [
-            'تخزين محلي آمن في المتصفح (localStorage & IndexedDB)',
-            'ربط بقاعدة بيانات سحابية مركزية',
-          ],
-        },
-      ];
-    }
+    return {
+      questions: buildFallbackConsultation(platform),
+      origin: 'fallback',
+      model: 'fallback-template',
+    };
   }
 
-  /**
-   * Phase 2: Generate Official PRD Specification Document
-   */
   static async generateSpec(
     idea: string,
     platform: PlatformType,
-    answers: Record<string, string>
+    answers: Record<string, string>,
+    providerOverride?: BanjarAiProvider
   ): Promise<ProjectSpec> {
-    const ai = this.getAiClient();
-    const appName = idea.slice(0, 30).trim() || 'تطبيق مُطوّري الذكي';
-    const cleanPackage = 'com.motaweri.' + appName.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 15);
-
-    if (ai) {
+    const provider = providerOverride || createConfiguredAiProvider();
+    if (provider.status.configured) {
       try {
-        store.recordGeminiCall(800);
-        const prompt = `أنت المهندس بَنْجَر (BANJAR). قم بإعداد وثيقة مواصفات فنية (PRD) لمشروع: "${idea}"
-المنصة: ${platform}
-إجابات العميل في مرحلة المشاورة: ${JSON.stringify(answers)}
-أجب بتنسيق JSON مطابق للمخطط:
-{
-  "appName": "اسم التطبيق",
-  "packageName": "com.motaweri.sample",
-  "targetPlatform": "${platform}",
-  "minAndroidVersion": "Android 5.0 (API 21)",
-  "targetAndroidVersion": "Android 15 (API 35)",
-  "summary": "ملخص تنفيذي للمشروع",
-  "features": ["ميزة 1", "ميزة 2", "ميزة 3", "ميزة 4"],
-  "architecture": "Clean Architecture + MVVM + Kotlin Jetpack Compose",
-  "uiScreens": ["شاشة البداية", "الرئيسية", "التفاصيل", "الإعدادات"],
-  "dependencies": ["androidx.compose", "androidx.room", "retrofit2"],
-  "securityNote": "تشفير آمن، لا توجد مفاتيح في الكود، أذونات دقيقة",
-  "playProtectNote": "تنبيه أمان متوقع عند التثبيت اليدوي Sideload خارج المتجر",
-  "estimatedBuildMinutes": 3
-}`;
-
-        const response = await ai.models.generateContent({
-          model: 'gemini-2.5-flash',
-          contents: prompt,
-          config: { responseMimeType: 'application/json' },
+        const result = await provider.generateJson<Partial<ProjectSpec>>({
+          systemInstruction:
+            'أنت المهندس المعماري بَنْجَر (BANJAR). قم بإعداد وثيقة مواصفات فنية (PRD) بصيغة JSON مطابقة للمخطط فقط. لا تضع أي مفاتيح API في المواصفات.',
+          prompt: `فكرة المشروع: "${idea}"
+المنصة المستهدفة: ${platform}
+إجابات العميل في المشاورة: ${JSON.stringify(answers || {})}
+أنشئ PRD مفصّلة وواقعية. لـ Android استخدم minSdkLevel بين 21 و26 وtargetSdkLevel = 35.`,
+          schema: SPEC_SCHEMA,
+          thinkingLevel: 'medium',
         });
 
-        const parsed = JSON.parse(response.text?.trim() || '{}');
-        if (parsed.appName && parsed.features) {
-          return parsed;
+        if (provider.status.provider === 'gemini') {
+          store.recordGeminiCall(result.estimatedTokens);
+        }
+
+        const parsed = result.data;
+        if (parsed && parsed.appName && Array.isArray(parsed.features) && parsed.features.length > 0) {
+          const minSdkLevel = extractSdkVersion(parsed.minSdkLevel ?? parsed.minAndroidVersion, 21);
+          const targetSdkLevel = Math.max(minSdkLevel, extractSdkVersion(parsed.targetSdkLevel ?? parsed.targetAndroidVersion, 35));
+          return {
+            appName: parsed.appName,
+            packageName: sanitizeAndroidPackageName(parsed.packageName || 'com.motaweri.generatedapp'),
+            targetPlatform: platform,
+            minAndroidVersion: parsed.minAndroidVersion || `Android (API ${minSdkLevel})`,
+            targetAndroidVersion: parsed.targetAndroidVersion || `Android (API ${targetSdkLevel})`,
+            minSdkLevel,
+            targetSdkLevel,
+            summary: parsed.summary || idea,
+            features: parsed.features,
+            architecture:
+              parsed.architecture ||
+              (platform === 'ANDROID' ? 'Kotlin + Jetpack Compose + Material 3' : 'React + TypeScript + Vite'),
+            uiScreens: Array.isArray(parsed.uiScreens) && parsed.uiScreens.length > 0 ? parsed.uiScreens : ['HomeScreen'],
+            dependencies: Array.isArray(parsed.dependencies) ? parsed.dependencies : [],
+            securityNote:
+              parsed.securityNote ||
+              'لا توجد مفاتيح API أو أسرار داخل الكود الناتج، ويتم التحقق من المسارات النسبية لمنع الخروج من مساحة العمل.',
+            playProtectNote:
+              parsed.playProtectNote ||
+              'لم يُبنَ ملف APK بعد. قد يظهر تحذير Play Protect الروتيني عند التثبيت اليدوي بعد البناء الفعلي.',
+            estimatedBuildMinutes:
+              typeof parsed.estimatedBuildMinutes === 'number' && parsed.estimatedBuildMinutes > 0
+                ? parsed.estimatedBuildMinutes
+                : platform === 'ANDROID'
+                ? 4
+                : 1,
+            generationOrigin: result.provider,
+            generationModel: result.model,
+          };
         }
       } catch (err) {
-        console.warn('Gemini spec fallback:', err);
+        console.warn('[BANJAR] Spec AI call failed, using explicit fallback:', err);
       }
     }
 
-    // Structured fallback
+    return buildFallbackSpec(idea, platform, answers);
+  }
+
+  /**
+   * Generates real, validated source files from the approved PRD and consultation answers.
+   * Rejects unsafe paths and secrets, never mislabels fallback files as Gemini output.
+   */
+  static async generateFiles(
+    spec: ProjectSpec,
+    answers: Record<string, string> = {},
+    options: CodeGenerationOptions = {}
+  ): Promise<CodeGenerationResult> {
+    const provider = options.providerOverride || createConfiguredAiProvider();
+    const allowFallback = options.allowFallback ?? true;
+    const minSdk = extractSdkVersion(spec.minSdkLevel ?? spec.minAndroidVersion, 21);
+    const targetSdk = Math.max(minSdk, extractSdkVersion(spec.targetSdkLevel ?? spec.targetAndroidVersion, 35));
+
+    const fallbackScaffold =
+      spec.targetPlatform === 'ANDROID'
+        ? buildAndroidFallbackProject({ ...spec, minSdkLevel: minSdk, targetSdkLevel: targetSdk })
+        : buildWebsiteFallbackProject(spec);
+
+    let fallbackReason: string | undefined;
+    let rejectedPaths: string[] = [];
+    let secretFindings: string[] = [];
+
+    if (provider.status.configured) {
+      try {
+        const platformRequirements =
+          spec.targetPlatform === 'ANDROID'
+            ? `Generate a complete, buildable Android project using Kotlin + Jetpack Compose + Material 3 with minSdk=${minSdk} and targetSdk=${targetSdk}.
+Required files:
+- settings.gradle.kts
+- build.gradle.kts
+- gradle.properties
+- gradle/libs.versions.toml
+- app/build.gradle.kts
+- app/proguard-rules.pro
+- app/src/main/AndroidManifest.xml
+- app/src/main/res/values/strings.xml
+- app/src/main/res/values/themes.xml
+- app/src/main/java/<package-path>/MainActivity.kt
+- Theme files (Color.kt, Type.kt, Theme.kt) and screen composable files tailored to the PRD
+- At least one JUnit unit test under app/src/test/java/<package-path>/`
+            : `Generate a complete, buildable React + TypeScript + Vite website runnable via "npm run build".
+Required files:
+- package.json (with react, react-dom, typescript, vite, @vitejs/plugin-react, @types/react, @types/react-dom, and "build": "tsc --noEmit && vite build")
+- tsconfig.json
+- vite.config.ts
+- index.html (pointing to /src/main.tsx and <div id="root">)
+- src/main.tsx
+- src/index.css
+- src/App.tsx
+- Modular UI components under src/components/ tailored to the PRD and Arabic RTL layout.`;
+
+        const result = await provider.generateJson<{ files: Array<{ path: string; language: string; content: string }> }>({
+          systemInstruction: `You are BANJAR (بَنْجَر), a senior software engineer in MOTAWERI.
+Output ONLY a valid JSON object matching { "files": [ { "path": "...", "language": "...", "content": "..." } ] }.
+Strict rules:
+- Use ONLY safe relative paths inside the project root (no leading "/", no "..", no backslashes, no .env, no .sh/.exe/.keystore files, no server.ts).
+- NEVER include API keys, tokens, credentials, or secrets in any generated file.
+- Write complete, syntactically valid source code with no placeholders or TODO stubs.`,
+          prompt: `Approved PRD:
+${JSON.stringify({
+  appName: spec.appName,
+  packageName: spec.packageName,
+  targetPlatform: spec.targetPlatform,
+  minSdkLevel: minSdk,
+  targetSdkLevel: targetSdk,
+  summary: spec.summary,
+  features: spec.features,
+  architecture: spec.architecture,
+  uiScreens: spec.uiScreens,
+}, null, 2)}
+
+Client Consultation Answers:
+${JSON.stringify(answers || {}, null, 2)}
+
+${platformRequirements}`,
+          schema: GENERATED_PROJECT_SCHEMA,
+          thinkingLevel: 'medium',
+        });
+
+        if (provider.status.provider === 'gemini') {
+          store.recordGeminiCall(result.estimatedTokens);
+        }
+
+        const validation = validateGeneratedFilesPayload(result.data, result.provider);
+        rejectedPaths = validation.rejectedPaths;
+        secretFindings = validation.secretFindings;
+
+        if (validation.accepted.length > 0) {
+          // Ensure every essential build config file exists; supplement missing ones explicitly as 'fallback'
+          const mergedMap = new Map<string, GeneratedFile>();
+          for (const f of validation.accepted) {
+            mergedMap.set(f.path, f);
+          }
+
+          const supplementedFromFallback: string[] = [];
+          for (const baseFile of fallbackScaffold) {
+            if (!mergedMap.has(baseFile.path)) {
+              mergedMap.set(baseFile.path, baseFile);
+              supplementedFromFallback.push(baseFile.path);
+            }
+          }
+
+          const finalFiles = Array.from(mergedMap.values());
+          const totalBytes = finalFiles.reduce((acc, f) => acc + f.size, 0);
+          const workspaceSha256 = sha256Hex(
+            [...finalFiles]
+              .sort((a, b) => a.path.localeCompare(b.path))
+              .map((f) => `${f.path}:${f.sha256}`)
+              .join('\n')
+          );
+
+          return {
+            files: finalFiles,
+            metadata: {
+              provider: result.provider,
+              model: result.model,
+              origin: result.provider,
+              fallbackUsed: supplementedFromFallback.length > 0,
+              fallbackReason:
+                supplementedFromFallback.length > 0
+                  ? `Supplemented ${supplementedFromFallback.length} missing structural config file(s) from fallback scaffold: ${supplementedFromFallback.join(', ')}`
+                  : undefined,
+              rejectedPaths,
+              secretFindings,
+              generatedAt: new Date().toISOString(),
+              fileCount: finalFiles.length,
+              totalBytes,
+              workspaceSha256,
+            },
+          };
+        }
+
+        fallbackReason = 'AI provider returned zero valid safe source files after validation.';
+      } catch (err: any) {
+        fallbackReason = err?.message || 'AI code generation failed';
+        console.warn('[BANJAR] AI code generation failed:', fallbackReason);
+        if (!allowFallback) {
+          throw new Error(fallbackReason);
+        }
+      }
+    } else {
+      fallbackReason = 'No AI provider is configured (GEMINI_API_KEY / LOCAL_AI_BASE_URL missing).';
+      if (!allowFallback) {
+        throw new Error(fallbackReason);
+      }
+    }
+
+    const totalBytes = fallbackScaffold.reduce((acc, f) => acc + f.size, 0);
+    const workspaceSha256 = sha256Hex(
+      [...fallbackScaffold]
+        .sort((a, b) => a.path.localeCompare(b.path))
+        .map((f) => `${f.path}:${f.sha256}`)
+        .join('\n')
+    );
+
     return {
-      appName,
-      packageName: cleanPackage || 'com.motaweri.app',
-      targetPlatform: platform,
-      minAndroidVersion: 'Android 5.0 (API 21) — لتغطية 99.2% من الأجهزة بأمان',
-      targetAndroidVersion: 'Android 15 (API 35) — أحدث المعايير القياسية لجوجل',
-      summary: `مشروع متكامل ومحسّن مبني وفق متطلبات العميل: ${idea}`,
-      features: [
-        'واجهات مستخدم متجاوبة وحديثة مع أنيميشن سلس',
-        'نظام تخزين محلي يدعم العمل أوفلاين مع مزامنة ذكية',
-        'إشعارات تفاعلية وإدارة إعدادات المستخدم وحفظ التفضيلات',
-        'كود معياري نظيف بنسبة 100% قابل للصيانة والتطوير',
-      ],
-      architecture: platform === 'ANDROID' 
-        ? 'Clean Architecture + MVVM + Kotlin + Jetpack Compose'
-        : 'React 19 + TypeScript + Tailwind CSS v4 + Responsive Modular Components',
-      uiScreens: ['شاشة البداية والترحيب (Splash)', 'الشاشة الرئيسية (Dashboard)', 'شاشة التفاصيل (Details)', 'شاشة الإعدادات والملف الشخصي'],
-      dependencies: platform === 'ANDROID'
-        ? ['androidx.core:core-ktx:1.13.1', 'androidx.compose.ui:ui:1.6.8', 'androidx.room:room-ktx:2.6.1']
-        : ['react@19', 'lucide-react', 'tailwindcss@4'],
-      securityNote: 'جميع المفاتيح والاتصالات محمية عبر بروتوكول TLS 1.3، ولا توجد أي أذونات خطرة غير مبررة.',
-      playProtectNote: 'قد يظهر نظام Android تحذير Play Protect الروتيني عند تثبيت الـ APK يدوياً لأول مرة نظراً لحداثة شهادة التوقيع.',
-      estimatedBuildMinutes: platform === 'ANDROID' ? 3 : 1,
+      files: fallbackScaffold,
+      metadata: {
+        provider: 'fallback',
+        model: 'fallback-template',
+        origin: 'fallback',
+        fallbackUsed: true,
+        fallbackReason,
+        rejectedPaths,
+        secretFindings,
+        generatedAt: new Date().toISOString(),
+        fileCount: fallbackScaffold.length,
+        totalBytes,
+        workspaceSha256,
+      },
     };
   }
 
   /**
-   * Phase 3: Generate Real Source Code Files
+   * Executes the real autonomous code-generation & verification pipeline WITHOUT setTimeout simulations.
+   * Never marks BUILDING or COMPLETED unless a real build runner/artifact has executed and verified.
    */
-  static generateFiles(spec: ProjectSpec): GeneratedFile[] {
-    if (spec.targetPlatform === 'ANDROID') {
-      return [
-        {
-          path: 'app/src/main/AndroidManifest.xml',
-          language: 'xml',
-          size: 1420,
-          content: `<?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="${spec.packageName}">
-
-    <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-
-    <application
-        android:allowBackup="true"
-        android:icon="@mipmap/ic_launcher"
-        android:label="${spec.appName}"
-        android:roundIcon="@mipmap/ic_launcher_round"
-        android:supportsRtl="true"
-        android:theme="@style/Theme.MotaweriApp">
-        <activity
-            android:name=".MainActivity"
-            android:exported="true"
-            android:theme="@style/Theme.MotaweriApp">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
-    </application>
-</manifest>`,
-        },
-        {
-          path: 'app/src/main/java/com/motaweri/app/MainActivity.kt',
-          language: 'kotlin',
-          size: 2850,
-          content: `package ${spec.packageName}
-
-import android.os.Bundle
-import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
-import androidx.compose.foundation.layout.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
-import ${spec.packageName}.ui.theme.MotaweriTheme
-
-class MainActivity : ComponentActivity() {
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        setContent {
-            MotaweriTheme {
-                Surface(
-                    modifier = Modifier.fillMaxSize(),
-                    color = MaterialTheme.colorScheme.background
-                ) {
-                    AppNavigation(appName = "${spec.appName}")
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun AppNavigation(appName: String) {
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text(appName) },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.primaryContainer
-                )
-            )
-        }
-    ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .padding(16.dp)
-        ) {
-            Text(
-                text = "مرحباً بك في $appName",
-                style = MaterialTheme.typography.headlineMedium
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = "تم إنشاء هذا التطبيق وتجميعه بالكامل عبر وكيل البرمجة المستقل بَنْجَر.",
-                style = MaterialTheme.typography.bodyLarge
-            )
-        }
-    }
-}`,
-        },
-        {
-          path: 'app/build.gradle.kts',
-          language: 'kotlin',
-          size: 1980,
-          content: `plugins {
-    alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
-}
-
-android {
-    namespace = "${spec.packageName}"
-    compileSdk = 35
-
-    defaultConfig {
-        applicationId = "${spec.packageName}"
-        minSdk = 21
-        targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
-
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        vectorDrawables {
-            useSupportLibrary = true
-        }
+  static async runAutonomousJob(jobId: string): Promise<ProjectJob | undefined> {
+    if (this.activeJobRuns.has(jobId)) {
+      return store.getJob(jobId);
     }
 
-    buildTypes {
-        release {
-            isMinifyEnabled = true
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
-            )
-        }
-    }
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
-    }
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-}`,
-        },
-      ];
-    } else {
-      return [
-        {
-          path: 'src/App.tsx',
-          language: 'typescript',
-          size: 2150,
-          content: `import React, { useState } from 'react';
-
-export default function App() {
-  const [activeTab, setActiveTab] = useState('home');
-
-  return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 font-sans" dir="rtl">
-      <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur px-6 py-4 flex items-center justify-between">
-        <h1 className="text-xl font-bold text-amber-400">${spec.appName}</h1>
-        <span className="text-xs bg-amber-500/10 text-amber-400 px-2.5 py-1 rounded-full border border-amber-500/20">
-          تم النشر بواسطة بَنْجَر
-        </span>
-      </header>
-      <main className="max-w-5xl mx-auto p-6">
-        <section className="bg-slate-900 border border-slate-800 rounded-2xl p-8 mb-6">
-          <h2 className="text-2xl font-bold mb-3">${spec.appName}</h2>
-          <p className="text-slate-400 mb-6 leading-relaxed">${spec.summary}</p>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            ${spec.features.map(f => `<div className="p-4 bg-slate-800/50 rounded-xl border border-slate-700/50"><p className="text-sm font-medium">✓ ${f}</p></div>`).join('\n')}
-          </div>
-        </section>
-      </main>
-    </div>
-  );
-}`,
-        },
-        {
-          path: 'package.json',
-          language: 'json',
-          size: 750,
-          content: JSON.stringify({
-            name: spec.appName.toLowerCase().replace(/[^a-z0-9]/g, '-'),
-            private: true,
-            version: '1.0.0',
-            scripts: { dev: 'vite', build: 'vite build' },
-            dependencies: { react: '^19.0.0', 'react-dom': '^19.0.0' },
-          }, null, 2),
-        },
-      ];
-    }
-  }
-
-  /**
-   * Phase 4: Autonomous Background Task Execution (Survives client disconnect)
-   */
-  static runAutonomousJob(jobId: string) {
     const job = store.getJob(jobId);
-    if (!job || !job.spec) return;
+    if (!job || !job.spec) return job;
+    if (job.status === 'PAUSED') return job;
 
-    // Background asynchronous worker
-    const stepDurationMs = 2500; // Simulated realistic progression for interactive UX
+    this.activeJobRuns.add(jobId);
+    const updateTimestamp = () => {
+      job.updatedAt = new Date().toISOString();
+      store.save();
+    };
 
-    // Step 1: Generate Code
-    setTimeout(() => {
-      const current = store.getJob(jobId);
-      if (!current || current.status === 'PAUSED' || current.status === 'FAILED') return;
+    try {
+      // Clear any stale/fake download URLs before starting a fresh run
+      job.apkDownloadUrl = undefined;
+      job.aabDownloadUrl = undefined;
+      job.previewUrl = undefined;
+      job.error = undefined;
 
-      current.status = 'GENERATING_CODE';
-      current.progressPercent = 30;
-      current.currentStepMessage = 'بَنْجَر يكتب ملفات المشروع ويهيكل الشاشات البرمجية...';
-      current.estimatedSecondsRemaining = 12;
-      current.files = this.generateFiles(current.spec!);
-      current.checkpoints.push({
+      // Stage 1: Real Code Generation
+      job.status = 'GENERATING_CODE';
+      job.progressPercent = 35;
+      job.estimatedSecondsRemaining = 0;
+      job.currentStepMessage = 'جارٍ توليد ملفات المشروع المصدرية والتحقق من أمان المسارات والمخطط...';
+      job.checkpoints.push({
         timestamp: new Date().toISOString(),
         step: 'GENERATING_CODE',
-        savedState: `تم كتابة ${current.files.length} ملفات برمجية بنجاح`,
+        savedState: 'بدأت عملية توليد الكود الحقيقي من وثيقة PRD المعتمدة',
       });
-      store.recordGitHubMinutes(1);
+      updateTimestamp();
 
-      // Step 2: Build Pipeline (APK or Web)
-      setTimeout(() => {
-        const current2 = store.getJob(jobId);
-        if (!current2 || current2.status === 'PAUSED' || current2.status === 'FAILED') return;
+      const generated = await this.generateFiles(job.spec, job.consultation.answers || {}, {
+        allowFallback: true,
+      });
 
-        current2.status = current2.spec!.targetPlatform === 'ANDROID' ? 'BUILDING_APK' : 'DEPLOYING_PREVIEW';
-        current2.progressPercent = 65;
-        current2.currentStepMessage = current2.spec!.targetPlatform === 'ANDROID'
-          ? 'تشغيل Gradle وتجميع ملف APK وتوقيعه عبر Keystore مشفر...'
-          : 'تجميع حزم الويب ونشر نسخة المعاينة الحية على السيرفر السحابي...';
-        current2.estimatedSecondsRemaining = 8;
-        current2.checkpoints.push({
+      // Respect Owner pause issued during generation
+      if ((store.getJob(jobId)?.status) === 'PAUSED') {
+        return store.getJob(jobId);
+      }
+
+      // Stage 2: Persist isolated workspace & real source archive on disk
+      const workspace = BuildEngine.writeProjectWorkspace(job.projectId, job.id, generated.files);
+      const sourceArchive = BuildEngine.createSourceArchive(job.projectId, job.id, workspace.workspaceDir);
+
+      job.files = workspace.writtenFiles;
+      job.generationMeta = {
+        ...generated.metadata,
+        fileCount: workspace.writtenFiles.length,
+        totalBytes: workspace.totalBytes,
+        workspaceSha256: workspace.workspaceSha256,
+      };
+      job.artifacts = sourceArchive ? [sourceArchive] : [];
+      job.sourceArchiveUrl = sourceArchive?.downloadUrl;
+      job.status = 'CODE_GENERATED';
+      job.progressPercent = 65;
+      const originLabel =
+        job.generationMeta.origin === 'gemini'
+          ? `Gemini (${job.generationMeta.model})`
+          : job.generationMeta.origin === 'local'
+          ? `Local AI (${job.generationMeta.model})`
+          : 'قالب احتياطي (Fallback — لم يُنتَج عبر Gemini)';
+
+      job.currentStepMessage = `تم توليد وحفظ ${job.files.length} ملف مصدري فعلي (${originLabel}).`;
+      job.checkpoints.push({
+        timestamp: new Date().toISOString(),
+        step: 'CODE_GENERATED',
+        savedState: `حُفظت ${job.files.length} ملفات (${job.generationMeta.totalBytes} bytes) في مساحة عمل معزولة — المصدر: ${originLabel}`,
+      });
+      updateTimestamp();
+
+      // Stage 3: Honest Static Source Verification (NOT fake Robolectric or Gradle!)
+      const minSdk = extractSdkVersion(job.spec.minSdkLevel ?? job.spec.minAndroidVersion, 21);
+      const report = BuildEngine.verifyGeneratedWorkspace(
+        job.files,
+        job.spec.targetPlatform,
+        minSdk,
+        sourceArchive
+      );
+      job.testReport = report;
+
+      if (!report.passed) {
+        job.status = 'FAILED';
+        job.progressPercent = 65;
+        job.error = `فشل التحقق الثابت من ملفات المصدر (${report.failedTests} فحص فشل من أصل ${report.totalTests}).`;
+        job.currentStepMessage = job.error;
+        job.checkpoints.push({
           timestamp: new Date().toISOString(),
-          step: current2.status,
-          savedState: 'أمر البناء أطلق بنجاح ومستقر في سيرفرات GitHub Actions',
+          step: 'FAILED',
+          savedState: job.error,
         });
-        store.recordGitHubMinutes(2);
+        const msgs = store.messages.get(job.projectId) || [];
+        msgs.push({
+          id: 'msg_fail_' + Date.now(),
+          projectId: job.projectId,
+          sender: 'BANJAR',
+          text: `${job.error} لا توجد روابط تحميل APK أو معاينة لأن الملفات لم تجتز التحقق.`,
+          timestamp: new Date().toISOString(),
+          metadata: {
+            type: 'FAILURE_CARD',
+            data: {
+              jobId: job.id,
+              reason: job.error,
+              testReport: report,
+            },
+          },
+        });
+        store.messages.set(job.projectId, msgs);
+        updateTimestamp();
+        return job;
+      }
 
-        // Step 3: Testing & Verification
-        setTimeout(() => {
-          const current3 = store.getJob(jobId);
-          if (!current3 || current3.status === 'PAUSED' || current3.status === 'FAILED') return;
+      // Stage 4: Honest Build Queueing (do NOT fake BUILDING or COMPLETED!)
+      const caps = BuildEngine.detectCapabilities();
+      const canBuildLocally =
+        job.spec.targetPlatform === 'ANDROID' ? caps.android.canBuildLocally : caps.website.canBuildLocally;
 
-          current3.status = 'TESTING';
-          current3.progressPercent = 85;
-          current3.currentStepMessage = 'إجراء اختبارات Robolectric الآلية وفحص التوافق وسلامة الـ Hash...';
-          current3.estimatedSecondsRemaining = 4;
-          current3.testReport = BuildEngine.runVerification(current3.spec!.appName, current3.spec!.targetPlatform);
-          current3.checkpoints.push({
-            timestamp: new Date().toISOString(),
-            step: 'TESTING',
-            savedState: `تم اجتياز ${current3.testReport.passedTests} اختبارات وفحص SHA-256 بنجاح`,
-          });
+      job.status = 'BUILD_QUEUED';
+      job.progressPercent = 80;
+      job.buildEnvironment = canBuildLocally
+        ? 'local-toolchain-available'
+        : caps.ciDispatchConfigured
+        ? 'github-actions-dispatch-ready'
+        : 'awaiting-isolated-build-worker';
 
-          // Step 4: Completed & Delivery
-          setTimeout(() => {
-            const current4 = store.getJob(jobId);
-            if (!current4 || current4.status === 'PAUSED' || current4.status === 'FAILED') return;
+      job.currentStepMessage =
+        job.spec.targetPlatform === 'ANDROID'
+          ? 'تم التحقق من ملفات مشروع Android الحقيقية وحفظ الأرشيف المصدري. المشروع في انتظار بيئة بناء Gradle المعزولة (BUILD_QUEUED) — لم يُبنَ APK بعد.'
+          : 'تم التحقق من ملفات مشروع Website الحقيقية وحفظ الأرشيف المصدري. المشروع في انتظار تنفيذ npm run build في بيئة بناء معزولة (BUILD_QUEUED).';
 
-            current4.status = 'COMPLETED';
-            current4.progressPercent = 100;
-            current4.currentStepMessage = 'اكتمل المشروع بنجاح! جميع الملفات وتقارير الفحص جاهزة للتسليم.';
-            current4.estimatedSecondsRemaining = 0;
-            current4.apkDownloadUrl = `/downloads/${jobId}_release.apk`;
-            current4.previewUrl = `https://motaweri-preview.web.app/${jobId}`;
-            current4.checkpoints.push({
-              timestamp: new Date().toISOString(),
-              step: 'COMPLETED',
-              savedState: 'تم تجهيز روابط التحميل والتقرير الفني في غرفة المحادثة',
-            });
+      job.checkpoints.push({
+        timestamp: new Date().toISOString(),
+        step: 'BUILD_QUEUED',
+        savedState: `اجتاز ${report.passedTests}/${report.totalTests} فحوصات مصدرية ثابتة | SHA-256 (${report.sha256Scope}): ${report.sha256.slice(0, 16)}...`,
+      });
 
-            // Post delivery message in project chat
-            const projectMessages = store.messages.get(current4.projectId) || [];
-            projectMessages.push({
-              id: 'delivery_' + Date.now(),
-              projectId: current4.projectId,
-              sender: 'BANJAR',
-              text: `أنهيت بناء ${current4.spec!.appName} بنجاح واجتازت جميع الفحوصات بنسبة 100%. يمكنك تنزيل ملف الـ APK، أو طلب إصدار AAB لنشره على متجر Google Play!`,
-              timestamp: new Date().toISOString(),
-              metadata: {
-                type: 'DELIVERY_CARD',
-                data: {
-                  jobId: current4.id,
-                  appName: current4.spec!.appName,
-                  platform: current4.spec!.targetPlatform,
-                  apkSizeMb: current4.testReport?.apkSizeMb,
-                  sha256: current4.testReport?.sha256,
-                  apkUrl: current4.apkDownloadUrl,
-                  previewUrl: current4.previewUrl,
-                  testReport: current4.testReport,
-                },
-              },
-            });
-            store.messages.set(current4.projectId, projectMessages);
-          }, stepDurationMs);
-        }, stepDurationMs);
-      }, stepDurationMs);
-    }, stepDurationMs);
+      const msgs = store.messages.get(job.projectId) || [];
+      msgs.push({
+        id: 'msg_src_' + Date.now(),
+        projectId: job.projectId,
+        sender: 'BANJAR',
+        text: `تم توليد ${job.files.length} ملف مصدر حقيقي وحفظها بأمان (${originLabel}) واجتياز ${report.passedTests}/${report.totalTests} فحوصات مصدرية ثابتة. الحالة الحالية: BUILD_QUEUED (بانتظار عامل البناء المعزول — لم يُبنَ APK/AAB أو يُنشر موقع بعد).`,
+        timestamp: new Date().toISOString(),
+        metadata: {
+          type: 'SOURCE_READY_CARD',
+          data: {
+            jobId: job.id,
+            appName: job.spec.appName,
+            platform: job.spec.targetPlatform,
+            fileCount: job.files.length,
+            totalBytes: job.generationMeta.totalBytes,
+            origin: job.generationMeta.origin,
+            model: job.generationMeta.model,
+            fallbackUsed: job.generationMeta.fallbackUsed,
+            fallbackReason: job.generationMeta.fallbackReason,
+            sourceArchiveUrl: job.sourceArchiveUrl,
+            sha256: report.sha256,
+            sha256Scope: report.sha256Scope,
+            buildExecuted: false,
+            testReport: report,
+          },
+        },
+      });
+      store.messages.set(job.projectId, msgs);
+      updateTimestamp();
+      return job;
+    } catch (err: any) {
+      job.status = 'FAILED';
+      job.error = err?.message || 'Unexpected error during code generation';
+      job.currentStepMessage = `فشلت العملية: ${job.error}`;
+      job.checkpoints.push({
+        timestamp: new Date().toISOString(),
+        step: 'FAILED',
+        savedState: job.error || 'Unknown failure',
+      });
+      const msgs = store.messages.get(job.projectId) || [];
+      msgs.push({
+        id: 'msg_err_' + Date.now(),
+        projectId: job.projectId,
+        sender: 'BANJAR',
+        text: `تعذر إكمال توليد المشروع: ${job.error}. لم يتم إنشاء أي رابط تنزيل.`,
+        timestamp: new Date().toISOString(),
+        metadata: {
+          type: 'FAILURE_CARD',
+          data: {
+            jobId: job.id,
+            reason: job.error,
+          },
+        },
+      });
+      store.messages.set(job.projectId, msgs);
+      updateTimestamp();
+      return job;
+    } finally {
+      this.activeJobRuns.delete(jobId);
+    }
   }
 }

@@ -114,6 +114,27 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     }
   };
 
+  const handleDownloadSourceArchive = async (archiveUrl: string, jobId: string) => {
+    if (!authToken) return;
+    try {
+      const res = await fetch(archiveUrl, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!res.ok) return;
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${jobId}_source.tar.gz`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error('Source archive download error:', err);
+    }
+  };
+
   const isVip = currentUser.role === 'VIP_CLIENT';
   const isOwner = currentUser.role === 'OWNER';
   const isRegular = currentUser.role === 'REGULAR_CLIENT';
@@ -506,21 +527,122 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 </div>
               )}
 
+              {/* Source Ready Card (Honest Phase 1: source generated & statically checked, awaiting isolated build) */}
+              {msg.metadata?.type === 'SOURCE_READY_CARD' && (
+                <div className="mr-12 max-w-2xl bg-gradient-to-br from-amber-950/30 via-slate-900 to-slate-900 border border-amber-500/40 rounded-2xl p-5 shadow-2xl space-y-4">
+                  <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-8 h-8 rounded-lg bg-amber-500/20 text-amber-400 flex items-center justify-center">
+                        <FileCode className="w-5 h-5" />
+                      </div>
+                      <div>
+                        <h4 className="font-bold text-sm text-slate-100">
+                          تم توليد ملفات المصدر الحقيقية — بانتظار البناء المعزول
+                        </h4>
+                        <span className="text-[11px] text-amber-300">
+                          الحالة: BUILD_QUEUED • المصدر: {msg.metadata.data.origin === 'gemini' ? `Gemini (${msg.metadata.data.model})` : msg.metadata.data.origin === 'local' ? `Local AI (${msg.metadata.data.model})` : 'Fallback Template (غير منتج عبر Gemini)'}
+                        </span>
+                      </div>
+                    </div>
+                    <span className="text-xs font-mono font-bold bg-slate-800 px-2 py-1 rounded text-slate-300">
+                      {msg.metadata.data.fileCount} ملف
+                    </span>
+                  </div>
+
+                  {msg.metadata.data.fallbackUsed && msg.metadata.data.fallbackReason && (
+                    <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl text-[11px] text-amber-200 leading-relaxed flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
+                      <span>
+                        <strong>ملاحظة مصدر التوليد:</strong> {msg.metadata.data.fallbackReason}
+                      </span>
+                    </div>
+                  )}
+
+                  {msg.metadata.data.sha256 && (
+                    <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3 text-xs space-y-1">
+                      <div className="flex items-center justify-between text-slate-400 gap-2">
+                        <span>SHA-256 ({msg.metadata.data.sha256Scope || 'SOURCE_ARCHIVE'}):</span>
+                        <span className="text-emerald-400 font-mono text-[11px] truncate max-w-[280px]" dir="ltr">
+                          {msg.metadata.data.sha256}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-slate-400">
+                        <span>حالة ملف APK/AAB أو المعاينة:</span>
+                        <span className="text-amber-300 font-medium">لم يُبنَ بعد (بانتظار عامل البناء)</span>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {msg.metadata.data.sourceArchiveUrl && (
+                      <button
+                        onClick={() => handleDownloadSourceArchive(msg.metadata!.data.sourceArchiveUrl, msg.metadata!.data.jobId)}
+                        className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold py-2.5 px-4 rounded-xl text-xs transition flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <Download className="w-4 h-4" />
+                        <span>تحميل أرشيف المصدر (.tar.gz)</span>
+                      </button>
+                    )}
+
+                    <button
+                      onClick={() => activeJob && onViewSpec(activeJob)}
+                      className="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-bold py-2.5 px-4 rounded-xl text-xs transition flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <FileCode className="w-4 h-4" />
+                      <span>استعراض جميع ملفات الكود</span>
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-2 pt-1">
+                    <button
+                      onClick={() => activeJob && onViewTestReport(activeJob)}
+                      className="flex-1 bg-slate-950 hover:bg-slate-800 text-slate-300 border border-slate-800 py-2 rounded-lg text-xs font-medium transition cursor-pointer flex items-center justify-center gap-1.5"
+                    >
+                      <Layers className="w-3.5 h-3.5 text-amber-400" />
+                      <span>تقرير التحقق الثابت الفعلي</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Failure Card */}
+              {msg.metadata?.type === 'FAILURE_CARD' && (
+                <div className="mr-12 max-w-2xl bg-red-950/30 border border-red-500/40 rounded-2xl p-5 shadow-xl space-y-3">
+                  <div className="flex items-center gap-2 text-red-400 font-bold text-sm">
+                    <AlertTriangle className="w-5 h-5" />
+                    <span>تعذر إكمال المهمة — لم يتم إنشاء روابط تنزيل</span>
+                  </div>
+                  <p className="text-xs text-red-200/90 leading-relaxed">{msg.metadata.data.reason}</p>
+                  {msg.metadata.data.testReport && (
+                    <button
+                      onClick={() => activeJob && onViewTestReport(activeJob)}
+                      className="bg-slate-950 hover:bg-slate-800 text-slate-200 border border-slate-700 py-2 px-3 rounded-lg text-xs font-medium transition cursor-pointer"
+                    >
+                      عرض تفاصيل الفحوصات الفاشلة
+                    </button>
+                  )}
+                </div>
+              )}
+
             </div>
           );
         })}
 
-        {/* Live Autonomous Build Progress (Survives client disconnection) */}
-        {activeJob && ['GENERATING_CODE', 'BUILDING_APK', 'DEPLOYING_PREVIEW', 'TESTING'].includes(activeJob.status) && (
+        {/* Live Autonomous Execution Progress */}
+        {activeJob && ['GENERATING_CODE', 'CODE_GENERATED', 'BUILD_QUEUED', 'BUILDING', 'BUILDING_APK', 'DEPLOYING_PREVIEW', 'TESTING'].includes(activeJob.status) && (
           <div className="mr-12 max-w-2xl bg-slate-900 border border-amber-500/40 rounded-2xl p-5 shadow-2xl space-y-4">
             
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-amber-400 font-bold text-sm">
-                <div className="w-3 h-3 rounded-full bg-amber-400 animate-pulse"></div>
-                <span>بَنْجَر يعمل في السيرفر السحابي (Autonomous Execution)</span>
+                <div className={`w-3 h-3 rounded-full bg-amber-400 ${activeJob.status === 'BUILD_QUEUED' ? '' : 'animate-pulse'}`}></div>
+                <span>
+                  {activeJob.status === 'BUILD_QUEUED'
+                    ? 'ملفات المصدر جاهزة — بانتظار عامل البناء المعزول'
+                    : 'بَنْجَر ينفذ المهمة على الخادم المستقل'}
+                </span>
               </div>
               <span className="text-xs font-mono font-bold text-slate-400">
-                {activeJob.progressPercent}%
+                {activeJob.progressPercent}% ({activeJob.status})
               </span>
             </div>
 
@@ -543,7 +665,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   <span>نقاط الحفظ والاستئناف (Persistent Checkpoints):</span>
                   <span className="text-emerald-400 flex items-center gap-1">
                     <Shield className="w-3 h-3" />
-                    <span>تستمر المهام عند إغلاق التطبيق</span>
+                    <span>محفوظة على القرص وتنجو من إعادة التشغيل</span>
                   </span>
                 </div>
                 {activeJob.checkpoints.slice(-3).map((cp, idx) => (
@@ -556,8 +678,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             )}
 
             <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1">
-              <span>الوقت التقديري المتبقي: ~{activeJob.estimatedSecondsRemaining} ثانية</span>
-              <span>البيئة: GitHub Actions Runner (4-Core / 16GB RAM)</span>
+              <span>بيئة البناء: {activeJob.buildEnvironment || 'local-verification'}</span>
+              <span>الملفات المولدة: {activeJob.files.length}</span>
             </div>
 
           </div>

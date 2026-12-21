@@ -157,9 +157,29 @@ export const SpecViewerModal: React.FC<SpecViewerModalProps> = ({ job, onClose }
               {/* Code Viewer */}
               {currentFile && (
                 <div className="bg-slate-950 border border-slate-800 rounded-xl overflow-hidden font-mono text-xs" dir="ltr">
-                  <div className="bg-slate-900/80 px-4 py-2 border-b border-slate-800 text-slate-400 flex items-center justify-between">
-                    <span>{currentFile.path}</span>
-                    <span>{currentFile.size} bytes</span>
+                  <div className="bg-slate-900/80 px-4 py-2 border-b border-slate-800 text-slate-400 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span>{currentFile.path}</span>
+                      <span
+                        className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                          currentFile.origin === 'gemini'
+                            ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                            : currentFile.origin === 'local'
+                            ? 'bg-sky-500/10 text-sky-400 border-sky-500/30'
+                            : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+                        }`}
+                      >
+                        {currentFile.origin}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-3 text-[11px]">
+                      <span>{currentFile.size} bytes</span>
+                      {currentFile.sha256 && (
+                        <span className="text-slate-500" title={currentFile.sha256}>
+                          sha256:{currentFile.sha256.slice(0, 12)}...
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <pre className="p-4 text-slate-300 overflow-x-auto max-h-72 leading-relaxed selection:bg-amber-500/30">
                     <code>{currentFile.content}</code>

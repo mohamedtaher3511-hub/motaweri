@@ -14,3 +14,4 @@ android-app/app/build/
 *.aab
 *.jks
 *.keystore
+.motaweri-data/

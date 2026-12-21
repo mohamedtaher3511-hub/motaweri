@@ -10,7 +10,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 import { store } from './src/server/store.ts';
 import { BanjarAgent } from './src/server/agent.ts';
 import { BuildEngine } from './src/server/buildEngine.ts';
-import { Project, ProjectJob, ChatMessage, UserAccount, PlatformType } from './src/server/types.ts';
+import { createConfiguredAiProvider } from './src/server/aiProvider.ts';
+import { sanitizeIdentifier } from './src/server/security.ts';
+import { Project, ProjectJob, ChatMessage, UserAccount, PlatformType, JobStatus } from './src/server/types.ts';
 
 dotenv.config();
 
@@ -111,19 +113,43 @@ function resolveAuthorizedUser(req: express.Request, res: express.Response): Use
   return user;
 }
 
+function resolveWorkerAuth(req: express.Request, res: express.Response): boolean {
+  const configuredToken = process.env.MOTAWERI_BUILD_WORKER_TOKEN?.trim();
+  if (!configuredToken) {
+    res.status(503).json({ error: 'Build worker callback is not configured on this server' });
+    return false;
+  }
+  const authHeader = req.header('authorization') || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Unauthorized: worker Bearer token required' });
+    return false;
+  }
+  const provided = authHeader.slice(7).trim();
+  if (!safeCompareSecret(provided, configuredToken)) {
+    res.status(403).json({ error: 'Forbidden: invalid worker token' });
+    return false;
+  }
+  return true;
+}
+
 function canAccessProject(user: UserAccount, project: Project): boolean {
   return user.role === 'OWNER' || project.ownerId === user.id;
 }
 
 function buildHealthPayload() {
+  const aiStatus = createConfiguredAiProvider().status;
   return {
     status: 'OK',
     platform: 'مُطوّري | MOTAWERI',
     agent: 'بَنْجَر | BANJAR',
-    version: '2.1.0-api',
-    model: 'gemini-2.5-flash',
+    version: '2.2.0-phase1',
+    model: aiStatus.model,
+    aiProvider: aiStatus.provider,
+    aiConfigured: aiStatus.configured,
+    isLocalAi: aiStatus.isLocal,
     hasApiKey: !!process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY',
     authMode: 'bearer-hmac',
+    persistence: 'self-hosted-file-atomic',
     serverTime: new Date().toISOString(),
   };
 }
@@ -136,7 +162,7 @@ async function startServer() {
   app.use(express.json({ limit: '1mb' }));
 
   // Return JSON 400 on malformed JSON request bodies
-  app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (err instanceof SyntaxError && 'body' in err) {
       return res.status(400).json({ error: 'Invalid JSON request payload' });
     }
@@ -155,7 +181,6 @@ async function startServer() {
     res.json(buildHealthPayload());
   });
 
-  // Workspace account directory (no private emails or credentials exposed publicly)
   app.get('/api/users', (_req, res) => {
     res.json(Array.from(store.users.values()).map(sanitizePublicUser));
   });
@@ -204,6 +229,12 @@ async function startServer() {
   // Authenticated API Routes
   // -------------------------------------------------------------
 
+  app.get('/api/capabilities', (req, res) => {
+    const authUser = resolveAuthorizedUser(req, res);
+    if (!authUser) return;
+    res.json(BuildEngine.detectCapabilities());
+  });
+
   app.get('/api/users/:id', (req, res) => {
     const authUser = resolveAuthorizedUser(req, res);
     if (!authUser) return;
@@ -223,7 +254,7 @@ async function startServer() {
     res.json(store.quotas);
   });
 
-  // 4. Projects Management
+  // Projects Management
   app.get('/api/projects', (req, res) => {
     const user = resolveAuthorizedUser(req, res);
     if (!user) return;
@@ -232,8 +263,7 @@ async function startServer() {
     if (user.role === 'OWNER') {
       return res.json(allProjects);
     }
-    const userProjects = allProjects.filter(p => p.ownerId === user.id);
-    res.json(userProjects);
+    res.json(allProjects.filter((p) => p.ownerId === user.id));
   });
 
   app.post('/api/projects', (req, res) => {
@@ -258,6 +288,7 @@ async function startServer() {
     }
 
     const projectId = 'proj_' + Date.now();
+    const now = new Date().toISOString();
     const newProject: Project = {
       id: projectId,
       title,
@@ -265,25 +296,29 @@ async function startServer() {
       platform: platform as PlatformType,
       ownerId: user.id,
       assignedToRole: user.role,
-      quote: user.role === 'VIP_CLIENT' ? {
-        amountUsd: platform === 'ANDROID' ? 150 : 80,
-        approved: false,
-        featuresSummary: 'تطوير مخصص وشامل مع دعم مباشر من بنجر ومراجعات مفتوحة.',
-      } : {
-        amountUsd: 0,
-        approved: true,
-        featuresSummary: 'نسخة تجريبية مجانية (Zero-Cost Trial).',
-      },
+      quote:
+        user.role === 'VIP_CLIENT'
+          ? {
+              amountUsd: platform === 'ANDROID' ? 150 : 80,
+              approved: false,
+              featuresSummary: 'تطوير مخصص مع توليد ملفات مصدرية حقيقية وفحصها قبل الإرسال لبيئة البناء المعزولة.',
+            }
+          : {
+              amountUsd: 0,
+              approved: true,
+              featuresSummary: 'نسخة تجريبية مجانية (Self-Hosted / Zero-Cost Mode).',
+            },
       versions: [],
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      createdAt: now,
+      updatedAt: now,
     };
 
     store.projects.set(projectId, newProject);
 
-    const initialGreeting = user.role === 'REGULAR_CLIENT'
-      ? `مرحباً بك يا ${user.name}! استلمت فكرتك "${title}". كمشترك في التجربة المجانية، يتم توجيه ومراجعة مشروعك مع المالك، وسيقوم بنجر بتنفيذ العمل بأعلى معايير الجودة.`
-      : `مرحباً بك يا ${user.name}! أنا بَنْجَر (BANJAR)، وكيلك البرمجي المستقل. أنا جاهز لتحليل متطلبات "${title}" والبدء فوراً بمرحلة المشاورة الفنية قبل كتابة أي كود.`;
+    const initialGreeting =
+      user.role === 'REGULAR_CLIENT'
+        ? `مرحباً بك يا ${user.name}! استلمت فكرتك "${title}". كمشترك في التجربة المجانية، تتم مراجعة المشروع مع المالك، وسيعمل بَنْجَر على إعداد المواصفات وتوليد ملفات المصدر الحقيقية.`
+        : `مرحباً بك يا ${user.name}! أنا بَنْجَر (BANJAR). أنا جاهز لتحليل متطلبات "${title}" والبدء بمرحلة المشاورة الفنية قبل صياغة PRD وتوليد ملفات المصدر.`;
 
     store.messages.set(projectId, [
       {
@@ -291,14 +326,15 @@ async function startServer() {
         projectId,
         sender: user.role === 'REGULAR_CLIENT' ? 'OWNER' : 'BANJAR',
         text: initialGreeting,
-        timestamp: new Date().toISOString(),
+        timestamp: now,
       },
     ]);
+    store.save();
 
     res.status(201).json(newProject);
   });
 
-  // 5. Chat History & Messaging
+  // Chat History & Messaging
   app.get('/api/projects/:projectId/messages', (req, res) => {
     const user = resolveAuthorizedUser(req, res);
     if (!user) return;
@@ -309,8 +345,7 @@ async function startServer() {
     if (!canAccessProject(user, project)) {
       return res.status(403).json({ error: 'Forbidden: access denied for this project' });
     }
-    const list = store.messages.get(req.params.projectId) || [];
-    res.json(list);
+    res.json(store.messages.get(req.params.projectId) || []);
   });
 
   app.post('/api/projects/:projectId/messages', (req, res) => {
@@ -340,11 +375,12 @@ async function startServer() {
     };
     list.push(newMsg);
     store.messages.set(projectId, list);
+    store.save();
 
     res.status(201).json(newMsg);
   });
 
-  // 6. Banjar Consultation Stage (Start questions)
+  // Banjar Consultation Stage
   app.post('/api/agent/start-consultation', async (req, res) => {
     const user = resolveAuthorizedUser(req, res);
     if (!user) return;
@@ -358,9 +394,13 @@ async function startServer() {
     }
 
     try {
-      const questions = await BanjarAgent.generateConsultationQuestions(idea || project.description, platform || project.platform);
+      const result = await BanjarAgent.generateConsultationQuestions(
+        idea || project.description,
+        platform || project.platform
+      );
 
       const jobId = 'job_' + Date.now();
+      const now = new Date().toISOString();
       const job: ProjectJob = {
         id: jobId,
         projectId,
@@ -368,52 +408,56 @@ async function startServer() {
         userRole: project.assignedToRole,
         status: 'CONSULTATION',
         progressPercent: 15,
-        currentStepMessage: 'مرحلة المشاورة الفنية: في انتظار إجابة العميل على خيارات التصميم والمعمارية',
-        estimatedSecondsRemaining: 30,
+        currentStepMessage: 'مرحلة المشاورة الفنية: في انتظار إجابات العميل',
+        estimatedSecondsRemaining: 0,
         survivesDisconnection: true,
         checkpoints: [
           {
-            timestamp: new Date().toISOString(),
+            timestamp: now,
             step: 'CONSULTATION',
-            savedState: `تم توليد ${questions.length} أسئلة مشاورة فنية قبل البرمجة`,
+            savedState: `تم توليد ${result.questions.length} أسئلة مشاورة فنية (المصدر: ${result.origin}/${result.model})`,
           },
         ],
         consultation: {
           completed: false,
-          questions,
+          questions: result.questions,
         },
         files: [],
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+        createdAt: now,
+        updatedAt: now,
       };
 
       store.jobs.set(jobId, job);
       project.currentJobId = jobId;
+      project.updatedAt = now;
 
       const messages = store.messages.get(projectId) || [];
       messages.push({
         id: 'msg_consult_' + Date.now(),
         projectId,
         sender: 'BANJAR',
-        text: 'قبل أن أبدأ بكتابة الكود وتأسيس المشروع، جمعت لك أهم الأسئلة الاستشارية لضمان أن التصميم والمعمارية تلائم متطلباتك بدقة:',
-        timestamp: new Date().toISOString(),
+        text: 'قبل أن أبدأ بتوليد الملفات المصدرية، جمعت لك أهم الأسئلة الاستشارية لضمان مطابقة التصميم والمعمارية لمتطلباتك:',
+        timestamp: now,
         metadata: {
           type: 'CONSULTATION_CARD',
           data: {
             jobId,
-            questions,
+            questions: result.questions,
+            origin: result.origin,
+            model: result.model,
           },
         },
       });
       store.messages.set(projectId, messages);
+      store.save();
 
-      res.json({ jobId, questions });
+      res.json({ jobId, questions: result.questions, origin: result.origin, model: result.model });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Consultation failed' });
     }
   });
 
-  // 7. Banjar Submit Consultation & Generate PRD Spec
+  // Submit Consultation & Generate PRD Spec
   app.post('/api/agent/submit-consultation', async (req, res) => {
     const user = resolveAuthorizedUser(req, res);
     if (!user) return;
@@ -431,17 +475,32 @@ async function startServer() {
       return res.status(403).json({ error: 'Forbidden: access denied for this project' });
     }
 
+    const safeAnswers: Record<string, string> = {};
+    if (answers && typeof answers === 'object') {
+      for (const [k, v] of Object.entries(answers)) {
+        if (typeof v === 'string') {
+          safeAnswers[k] = v.slice(0, 500);
+        }
+      }
+    }
+
     job.consultation.completed = true;
+    job.consultation.answers = safeAnswers;
+    job.consultation.questions = job.consultation.questions.map((q) => ({
+      ...q,
+      selectedOption: safeAnswers[q.id] || q.selectedOption,
+    }));
     job.status = 'SPEC_DRAFTED';
     job.progressPercent = 25;
-    job.currentStepMessage = 'إعداد وثيقة المواصفات الفنية (PRD) للاعتماد...';
+    job.currentStepMessage = 'تمت صياغة وثيقة المواصفات الفنية (PRD) وهي بانتظار اعتمادك.';
 
-    const spec = await BanjarAgent.generateSpec(project.description, project.platform, answers);
+    const spec = await BanjarAgent.generateSpec(project.description, project.platform, safeAnswers);
     job.spec = spec;
+    job.updatedAt = new Date().toISOString();
     job.checkpoints.push({
-      timestamp: new Date().toISOString(),
+      timestamp: job.updatedAt,
       step: 'SPEC_DRAFTED',
-      savedState: `تمت صياغة وثيقة المواصفات (${spec.appName}) وجاهزة للاعتماد`,
+      savedState: `تمت صياغة PRD (${spec.appName}) — المصدر: ${spec.generationOrigin || 'fallback'}`,
     });
 
     const messages = store.messages.get(project.id) || [];
@@ -449,8 +508,8 @@ async function startServer() {
       id: 'msg_spec_' + Date.now(),
       projectId: project.id,
       sender: 'BANJAR',
-      text: 'بناءً على مشاوراتنا، أعددت وثيقة المواصفات الفنية (PRD) لمراجعتها واعتمادها. بمجرد موافقتك، سأنطلق في العمل المستقل لتجهيز الكود والبناء واختباره.',
-      timestamp: new Date().toISOString(),
+      text: 'بناءً على مشاوراتنا، أعددت وثيقة المواصفات الفنية (PRD). بعد اعتمادك سأبدأ فوراً بتوليد ملفات المشروع المصدرية الحقيقية وحفظها والتحقق منها.',
+      timestamp: job.updatedAt,
       metadata: {
         type: 'PRD_APPROVAL_CARD',
         data: {
@@ -460,29 +519,32 @@ async function startServer() {
       },
     });
     store.messages.set(project.id, messages);
+    store.save();
 
     res.json({ jobId, spec });
   });
 
-  // 8. Approve PRD & Trigger Autonomous Build
+  // Approve PRD & Run Real Autonomous Code Generation
   app.post('/api/agent/approve-spec-and-build', (req, res) => {
     const user = resolveAuthorizedUser(req, res);
     if (!user) return;
     const { jobId } = req.body;
     const job = store.getJob(jobId);
-    if (!job) {
-      return res.status(404).json({ error: 'Job not found' });
+    if (!job || !job.spec) {
+      return res.status(404).json({ error: 'Job or PRD spec not found' });
     }
     const project = store.getProject(job.projectId);
     if (!project || !canAccessProject(user, project)) {
       return res.status(403).json({ error: 'Forbidden: access denied for this project' });
     }
 
+    const now = new Date().toISOString();
     job.status = 'SPEC_APPROVED';
     job.progressPercent = 30;
-    job.currentStepMessage = 'تم اعتماد المواصفات! بَنْجَر يبدأ العمل المستقل في السيرفر السحابي...';
+    job.currentStepMessage = 'تم اعتماد المواصفات! جارٍ تشغيل مولد الكود الحقيقي...';
+    job.updatedAt = now;
     job.checkpoints.push({
-      timestamp: new Date().toISOString(),
+      timestamp: now,
       step: 'SPEC_APPROVED',
       savedState: 'اعتمد العميل وثيقة المواصفات رسمياً',
     });
@@ -492,17 +554,18 @@ async function startServer() {
       id: 'msg_start_' + Date.now(),
       projectId: job.projectId,
       sender: 'BANJAR',
-      text: 'تم اعتماد المواصفات بنجاح. سأتولى الآن كتابة الكود والتجميع وبناء الـ APK وإجراء الفحوصات في السيرفر المستقل. يمكنك إغلاق التطبيق أو فصل الإنترنت وسيكتمل العمل تلقائياً.',
-      timestamp: new Date().toISOString(),
+      text: 'تم اعتماد المواصفات بنجاح. سأبدأ الآن توليد ملفات المشروع المصدرية الحقيقية وحفظها في مساحة عمل معزولة ثم إجراء التحقق الثابت منها. لن تُعلن حالة البناء أو الإكمال إلا عند تنفيذ بناء حقيقي.',
+      timestamp: now,
     });
     store.messages.set(job.projectId, messages);
+    store.save();
 
-    BanjarAgent.runAutonomousJob(jobId);
+    void BanjarAgent.runAutonomousJob(jobId);
 
     res.json({ success: true, job });
   });
 
-  // 9. Job Status & Checkpoints Polling
+  // Job Status & Checkpoints Polling
   app.get('/api/agent/jobs/:jobId', (req, res) => {
     const user = resolveAuthorizedUser(req, res);
     if (!user) return;
@@ -517,7 +580,89 @@ async function startServer() {
     res.json(job);
   });
 
-  // 10. Pause / Resume Job (Owner control)
+  // Inspect generated files for a job
+  app.get('/api/agent/jobs/:jobId/files', (req, res) => {
+    const user = resolveAuthorizedUser(req, res);
+    if (!user) return;
+    const job = store.getJob(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Job not found' });
+    }
+    const project = store.getProject(job.projectId);
+    if (!project || !canAccessProject(user, project)) {
+      return res.status(403).json({ error: 'Forbidden: access denied for this project' });
+    }
+    res.json({
+      jobId: job.id,
+      status: job.status,
+      generationMeta: job.generationMeta,
+      files: job.files,
+    });
+  });
+
+  // Download real source archive (.tar.gz) verified with SHA-256
+  app.get('/api/agent/jobs/:jobId/source-archive', (req, res) => {
+    const user = resolveAuthorizedUser(req, res);
+    if (!user) return;
+    const job = store.getJob(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Job not found' });
+    }
+    const project = store.getProject(job.projectId);
+    if (!project || !canAccessProject(user, project)) {
+      return res.status(403).json({ error: 'Forbidden: access denied for this project' });
+    }
+
+    const archive = job.artifacts?.find((a) => a.kind === 'SOURCE_ARCHIVE');
+    if (!archive || !fs.existsSync(archive.storagePath)) {
+      return res.status(404).json({ error: 'Source archive has not been generated for this job yet' });
+    }
+
+    const resolvedArchive = path.resolve(archive.storagePath);
+    if (!resolvedArchive.startsWith(path.resolve(store.artifactsRoot) + path.sep)) {
+      return res.status(403).json({ error: 'Invalid archive storage path' });
+    }
+
+    res.setHeader('Content-Type', 'application/gzip');
+    res.setHeader('Content-Disposition', `attachment; filename="${sanitizeIdentifier(job.id)}_source.tar.gz"`);
+    res.setHeader('X-Artifact-SHA256', archive.sha256);
+    res.setHeader('X-Artifact-Size', String(archive.sizeBytes));
+    return res.sendFile(resolvedArchive);
+  });
+
+  // Retry a PAUSED or FAILED job
+  app.post('/api/agent/jobs/:jobId/retry', (req, res) => {
+    const user = resolveAuthorizedUser(req, res);
+    if (!user) return;
+    const job = store.getJob(req.params.jobId);
+    if (!job || !job.spec) {
+      return res.status(404).json({ error: 'Job or spec not found' });
+    }
+    const project = store.getProject(job.projectId);
+    if (!project || !canAccessProject(user, project)) {
+      return res.status(403).json({ error: 'Forbidden: access denied for this project' });
+    }
+    if (job.status !== 'FAILED' && job.status !== 'PAUSED') {
+      return res.status(409).json({ error: `Job cannot be retried from status "${job.status}"` });
+    }
+
+    job.retryCount = (job.retryCount || 0) + 1;
+    job.status = 'SPEC_APPROVED';
+    job.error = undefined;
+    job.currentStepMessage = `إعادة المحاولة رقم ${job.retryCount}...`;
+    job.updatedAt = new Date().toISOString();
+    job.checkpoints.push({
+      timestamp: job.updatedAt,
+      step: 'SPEC_APPROVED',
+      savedState: `إعادة تشغيل المهمة (محاولة #${job.retryCount})`,
+    });
+    store.save();
+
+    void BanjarAgent.runAutonomousJob(job.id);
+    res.json({ success: true, job });
+  });
+
+  // Pause / Resume Job (Owner control)
   app.post('/api/agent/jobs/:jobId/toggle-pause', (req, res) => {
     const user = resolveAuthorizedUser(req, res);
     if (!user) return;
@@ -529,25 +674,34 @@ async function startServer() {
       return res.status(404).json({ error: 'Job not found' });
     }
 
+    const now = new Date().toISOString();
     if (job.status === 'PAUSED') {
-      job.status = 'GENERATING_CODE';
+      job.status = 'SPEC_APPROVED';
       job.currentStepMessage = 'تم استئناف المهمة بواسطة المالك...';
-      BanjarAgent.runAutonomousJob(job.id);
+      job.checkpoints.push({
+        timestamp: now,
+        step: job.status,
+        savedState: 'استئناف المهمة بواسطة المالك',
+      });
+      job.updatedAt = now;
+      store.save();
+      void BanjarAgent.runAutonomousJob(job.id);
     } else {
       job.status = 'PAUSED';
       job.currentStepMessage = 'تم إيقاف المهمة مؤقتاً بواسطة المالك.';
+      job.checkpoints.push({
+        timestamp: now,
+        step: job.status,
+        savedState: 'تغيير الحالة إلى PAUSED بواسطة الإدارة',
+      });
+      job.updatedAt = now;
+      store.save();
     }
-
-    job.checkpoints.push({
-      timestamp: new Date().toISOString(),
-      step: job.status,
-      savedState: `تغيير الحالة إلى ${job.status} بواسطة الإدارة`,
-    });
 
     res.json(job);
   });
 
-  // 11. Request AAB Build (for Android)
+  // Honest AAB Build Request — queues for isolated build worker instead of faking an AAB file
   app.post('/api/agent/jobs/:jobId/request-aab', (req, res) => {
     const user = resolveAuthorizedUser(req, res);
     if (!user) return;
@@ -559,39 +713,102 @@ async function startServer() {
     if (!project || !canAccessProject(user, project)) {
       return res.status(403).json({ error: 'Forbidden: access denied for this project' });
     }
+    if (job.spec.targetPlatform !== 'ANDROID') {
+      return res.status(400).json({ error: 'AAB builds are only supported for Android projects' });
+    }
+    if (job.files.length === 0) {
+      return res.status(409).json({ error: 'Generate verified source files before queuing an AAB build' });
+    }
 
-    const aabReport = BuildEngine.runVerification(job.spec.appName, 'ANDROID', true);
-    job.aabDownloadUrl = `/downloads/${job.id}_release.aab`;
-    store.recordGitHubMinutes(3);
+    const now = new Date().toISOString();
+    job.status = 'BUILD_QUEUED';
+    job.currentStepMessage = 'تم إدراج طلب بناء AAB في قائمة انتظار عامل البناء المعزول (لم يُنتَج ملف AAB بعد).';
+    job.updatedAt = now;
+    job.checkpoints.push({
+      timestamp: now,
+      step: 'BUILD_QUEUED',
+      savedState: 'طلب العميل إنشاء حزمة AAB؛ بانتظار تشغيل GitHub Actions أو عامل Gradle معزول',
+    });
 
     const messages = store.messages.get(job.projectId) || [];
     messages.push({
-      id: 'msg_aab_' + Date.now(),
+      id: 'msg_aab_queue_' + Date.now(),
       projectId: job.projectId,
       sender: 'BANJAR',
-      text: `تم إنشاء حزمة Android App Bundle (AAB) بنجاح بحجم ${aabReport.apkSizeMb}MB وموقعة بشهادة الإنتاج. يمكنك الآن تحميلها ورفعها مباشرة إلى Google Play Console.`,
-      timestamp: new Date().toISOString(),
-      metadata: {
-        type: 'DELIVERY_CARD',
-        data: {
-          jobId: job.id,
-          appName: job.spec.appName,
-          platform: 'ANDROID',
-          apkSizeMb: aabReport.apkSizeMb,
-          sha256: aabReport.sha256,
-          apkUrl: job.apkDownloadUrl,
-          aabUrl: job.aabDownloadUrl,
-          aabReady: true,
-          testReport: aabReport,
-        },
-      },
+      text: 'تم استلام طلب إنشاء حزمة AAB ووُضع المشروع في حالة BUILD_QUEUED. لن يظهر رابط تنزيل AAB إلا بعد بناء الحزمة فعلياً والتحقق من بصمتها SHA-256.',
+      timestamp: now,
     });
     store.messages.set(job.projectId, messages);
+    store.save();
 
-    res.json({ success: true, aabUrl: job.aabDownloadUrl, report: aabReport });
+    res.status(202).json({
+      queued: true,
+      status: job.status,
+      message: job.currentStepMessage,
+      sourceArchiveUrl: job.sourceArchiveUrl,
+    });
   });
 
-  // 12. Approve Quote (For VIP Clients)
+  // Isolated CI / Self-Hosted Build Worker Callback (authenticated via MOTAWERI_BUILD_WORKER_TOKEN)
+  app.post('/api/agent/jobs/:jobId/report-build', (req, res) => {
+    if (!resolveWorkerAuth(req, res)) return;
+    const job = store.getJob(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Job not found' });
+    }
+
+    const allowedStatuses = new Set<JobStatus>(['BUILDING', 'TESTING', 'COMPLETED', 'FAILED']);
+    const incomingStatus = String(req.body?.status || '') as JobStatus;
+    if (!allowedStatuses.has(incomingStatus)) {
+      return res.status(400).json({ error: 'Invalid build worker status' });
+    }
+
+    const sha256 = typeof req.body?.sha256 === 'string' ? req.body.sha256.trim() : '';
+    if (incomingStatus === 'COMPLETED') {
+      const hasRealSha = /^[a-f0-9]{64}$/i.test(sha256);
+      const hasArtifactUrl = Boolean(req.body?.apkDownloadUrl || req.body?.aabDownloadUrl || req.body?.previewUrl);
+      if (!hasRealSha || !hasArtifactUrl || req.body?.testReport?.passed !== true) {
+        return res.status(400).json({
+          error: 'COMPLETED status requires verified 64-char SHA-256, real artifact URL, and passing testReport',
+        });
+      }
+      job.apkDownloadUrl = typeof req.body.apkDownloadUrl === 'string' ? req.body.apkDownloadUrl : job.apkDownloadUrl;
+      job.aabDownloadUrl = typeof req.body.aabDownloadUrl === 'string' ? req.body.aabDownloadUrl : job.aabDownloadUrl;
+      job.previewUrl = typeof req.body.previewUrl === 'string' ? req.body.previewUrl : job.previewUrl;
+      job.testReport = req.body.testReport;
+      job.progressPercent = 100;
+    } else if (incomingStatus === 'BUILDING') {
+      job.progressPercent = 85;
+    } else if (incomingStatus === 'TESTING') {
+      job.progressPercent = 92;
+    } else if (incomingStatus === 'FAILED') {
+      job.error = typeof req.body?.error === 'string' ? req.body.error : 'Build worker reported failure';
+    }
+
+    const buildMinutes = Number(req.body?.buildMinutes || 0);
+    if (Number.isFinite(buildMinutes) && buildMinutes > 0) {
+      store.recordGitHubMinutes(buildMinutes);
+    }
+
+    job.status = incomingStatus;
+    job.ciRunId = typeof req.body?.ciRunId === 'string' ? req.body.ciRunId : job.ciRunId;
+    job.ciRunUrl = typeof req.body?.ciRunUrl === 'string' ? req.body.ciRunUrl : job.ciRunUrl;
+    job.currentStepMessage =
+      typeof req.body?.message === 'string' && req.body.message.trim()
+        ? req.body.message.trim()
+        : `تحديث عامل البناء المعزول: ${incomingStatus}`;
+    job.updatedAt = new Date().toISOString();
+    job.checkpoints.push({
+      timestamp: job.updatedAt,
+      step: incomingStatus,
+      savedState: job.currentStepMessage,
+    });
+    store.save();
+
+    res.json({ success: true, job });
+  });
+
+  // Approve Quote (For VIP Clients)
   app.post('/api/projects/:projectId/approve-quote', (req, res) => {
     const user = resolveAuthorizedUser(req, res);
     if (!user) return;
@@ -604,15 +821,17 @@ async function startServer() {
     }
 
     project.quote.approved = true;
+    project.updatedAt = new Date().toISOString();
     const messages = store.messages.get(project.id) || [];
     messages.push({
       id: 'msg_quote_ok_' + Date.now(),
       projectId: project.id,
       sender: 'USER',
       text: `وافقت على عرض السعر ($${project.quote.amountUsd}). دعنا نبدأ مرحلة المشاورة وتحديد المواصفات!`,
-      timestamp: new Date().toISOString(),
+      timestamp: project.updatedAt,
     });
     store.messages.set(project.id, messages);
+    store.save();
 
     res.json(project);
   });
@@ -623,10 +842,9 @@ async function startServer() {
   });
 
   app.use('/downloads', (_req, res) => {
-    res.status(404).json({ error: 'Build artifact not generated yet; build via GitHub Actions' });
+    res.status(404).json({ error: 'No built APK/AAB artifact exists yet. Build must execute in an isolated build worker or GitHub Actions.' });
   });
 
-  // JSON error fallback for API/health routes
   app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (req.path.startsWith('/api') || req.path === '/health' || req.path.startsWith('/downloads')) {
       return res.status(500).json({ error: 'Internal server error' });
@@ -634,9 +852,7 @@ async function startServer() {
     return next(err);
   });
 
-  // -------------------------------------------------------------
   // Vite Frontend Middleware / Static Serve
-  // -------------------------------------------------------------
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -662,7 +878,7 @@ async function startServer() {
 
   const portNum = Number(PORT) || 3000;
   app.listen(portNum, '0.0.0.0', () => {
-    console.log(`[MOTAWERI] Server running on port ${portNum}`);
+    console.log(`[MOTAWERI] Self-hosted server running on port ${portNum}`);
   });
 }
 

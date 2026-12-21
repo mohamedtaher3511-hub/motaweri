@@ -16,6 +16,8 @@ enum class JobStatus {
     SPEC_DRAFTED,
     SPEC_APPROVED,
     GENERATING_CODE,
+    CODE_GENERATED,
+    BUILD_QUEUED,
     BUILDING,
     TESTING,
     COMPLETED,

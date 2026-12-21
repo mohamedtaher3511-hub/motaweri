@@ -15,12 +15,15 @@ export interface UserAccount {
 
 export type PlatformType = 'ANDROID' | 'WEBSITE';
 
-export type JobStatus = 
+export type JobStatus =
   | 'IDLE'
   | 'CONSULTATION'
   | 'SPEC_DRAFTED'
   | 'SPEC_APPROVED'
   | 'GENERATING_CODE'
+  | 'CODE_GENERATED'
+  | 'BUILD_QUEUED'
+  | 'BUILDING'
   | 'BUILDING_APK'
   | 'BUILDING_AAB'
   | 'TESTING'
@@ -28,6 +31,8 @@ export type JobStatus =
   | 'COMPLETED'
   | 'PAUSED'
   | 'FAILED';
+
+export type GenerationOrigin = 'gemini' | 'local' | 'fallback';
 
 export interface ConsultationQuestion {
   id: string;
@@ -41,8 +46,10 @@ export interface ProjectSpec {
   appName: string;
   packageName: string;
   targetPlatform: PlatformType;
-  minAndroidVersion: string; // e.g. "Android 5.0 (API 21)"
-  targetAndroidVersion: string; // e.g. "Android 15 (API 35)"
+  minAndroidVersion: string;
+  targetAndroidVersion: string;
+  minSdkLevel?: number;
+  targetSdkLevel?: number;
   summary: string;
   features: string[];
   architecture: string;
@@ -52,6 +59,8 @@ export interface ProjectSpec {
   playProtectNote: string;
   playProtectNotice?: string;
   estimatedBuildMinutes: number;
+  generationOrigin?: GenerationOrigin;
+  generationModel?: string;
 }
 
 export interface GeneratedFile {
@@ -59,23 +68,87 @@ export interface GeneratedFile {
   language: string;
   content: string;
   size: number;
+  sha256: string;
+  origin: GenerationOrigin;
+}
+
+export interface GenerationMetadata {
+  provider: 'gemini' | 'local' | 'fallback' | 'none';
+  model: string;
+  origin: GenerationOrigin;
+  fallbackUsed: boolean;
+  fallbackReason?: string;
+  rejectedPaths: string[];
+  secretFindings: string[];
+  generatedAt: string;
+  fileCount: number;
+  totalBytes: number;
+  workspaceSha256: string;
+}
+
+export interface ArtifactRecord {
+  kind: 'SOURCE_ARCHIVE' | 'APK' | 'AAB' | 'WEBSITE_DIST';
+  fileName: string;
+  storagePath: string;
+  downloadUrl: string;
+  sizeBytes: number;
+  sizeMb: number;
+  sha256: string;
+  createdAt: string;
+  verifiedBy: string;
+}
+
+export interface TestCheckResult {
+  name: string;
+  category: 'security' | 'structure' | 'syntax' | 'build' | 'unit_test' | 'signing';
+  passed: boolean;
+  detail: string;
 }
 
 export interface TestResultReport {
   passed: boolean;
+  buildExecuted: boolean;
+  verificationMode: 'STATIC_SOURCE_CHECK' | 'LOCAL_REAL_BUILD' | 'CI_REAL_BUILD';
   totalTests: number;
   passedTests: number;
   failedTests: number;
-  apkSizeMb: number;
+  apkSizeMb: number | null;
+  sourceSizeMb: number;
+  artifactSizeBytes: number;
   sha256: string;
+  sha256Scope: 'SOURCE_ARCHIVE' | 'APK' | 'AAB' | 'WEBSITE_DIST' | 'WORKSPACE_FILES' | 'NONE';
   lintWarnings: number;
   lintErrors: number;
-  robolectricTestsPassed: boolean;
-  dexMethodCount: number;
-  targetSdk: number;
-  minSdk: number;
+  robolectricTestsPassed: boolean | null;
+  dexMethodCount: number | null;
+  targetSdk: number | null;
+  minSdk: number | null;
   playProtectNote: string;
+  checks: TestCheckResult[];
   detailedLogs: string[];
+  executedAt: string;
+}
+
+export interface BuildCapabilities {
+  android: {
+    javaAvailable: boolean;
+    gradleAvailable: boolean;
+    androidSdkAvailable: boolean;
+    canBuildLocally: boolean;
+  };
+  website: {
+    nodeAvailable: boolean;
+    npmAvailable: boolean;
+    bunAvailable: boolean;
+    canBuildLocally: boolean;
+  };
+  ciDispatchConfigured: boolean;
+  aiProvider: {
+    provider: 'gemini' | 'local' | 'none';
+    model: string;
+    configured: boolean;
+    isLocal: boolean;
+  };
 }
 
 export interface ProjectJob {
@@ -96,13 +169,21 @@ export interface ProjectJob {
   consultation: {
     completed: boolean;
     questions: ConsultationQuestion[];
+    answers?: Record<string, string>;
   };
   spec?: ProjectSpec;
   files: GeneratedFile[];
+  generationMeta?: GenerationMetadata;
+  artifacts?: ArtifactRecord[];
+  sourceArchiveUrl?: string;
   apkDownloadUrl?: string;
   aabDownloadUrl?: string;
   previewUrl?: string;
   testReport?: TestResultReport;
+  ciRunId?: string;
+  ciRunUrl?: string;
+  buildEnvironment?: string;
+  retryCount?: number;
   createdAt: string;
   updatedAt: string;
   error?: string;
@@ -115,7 +196,14 @@ export interface ChatMessage {
   text: string;
   timestamp: string;
   metadata?: {
-    type?: 'CONSULTATION_CARD' | 'PRD_APPROVAL_CARD' | 'BUILD_PROGRESS' | 'DELIVERY_CARD' | 'QUOTE_CARD';
+    type?:
+      | 'CONSULTATION_CARD'
+      | 'PRD_APPROVAL_CARD'
+      | 'BUILD_PROGRESS'
+      | 'SOURCE_READY_CARD'
+      | 'DELIVERY_CARD'
+      | 'FAILURE_CARD'
+      | 'QUOTE_CARD';
     data?: any;
   };
 }
@@ -139,6 +227,8 @@ export interface Project {
     releaseDate: string;
     apkUrl?: string;
     aabUrl?: string;
+    sourceArchiveUrl?: string;
+    sha256?: string;
     changes: string[];
   }[];
   createdAt: string;
