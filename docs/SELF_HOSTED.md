@@ -1,35 +1,85 @@
-# MOTAWERI Self-Hosted Architecture Guide
+# MOTAWERI Self-Hosted Deployment Guide (Phase 3)
 
-MOTAWERI runs as an independent, self-hosted Node.js/Express + React/Vite server with **zero mandatory dependency** on Google Cloud, Firebase, Cloud Run, or paid services.
+MOTAWERI runs as an independent, self-hosted Node.js/Express + React/Vite orchestration server paired with a separate Docker build worker. **Zero mandatory dependency** on Google Cloud, Firebase, Cloud Run, or paid services.
 
-## 1. Local / Self-Hosted Installation
+## 1. Host Requirements
+- **Minimum for Website builds:** Linux x86_64/arm64, 2 vCPU, 4 GB RAM, 20 GB free SSD, Docker Engine + Compose v2.
+- **Recommended for Android APK/AAB builds:** Linux x86_64, 4+ vCPU, 8–16 GB RAM, 50+ GB free SSD, Docker Engine + Compose v2.
+- **Optional host-side signature re-verification:** `apksigner` / `jarsigner` (from Android Build-Tools / JDK) on the server host.
+
+Run the preflight check before deploying:
 ```bash
-bun install        # or npm install
-bun run build      # builds frontend into dist/
-NODE_ENV=production PORT=3000 bun run start
+chmod +x scripts/self-hosted.sh
+./scripts/self-hosted.sh preflight
 ```
 
-## 2. Configuration (`.env`)
-Copy `.env.example` to `.env` and configure only what you use:
-- `OWNER_ACCESS_CODE`: Enables passcode protection on Owner login (`POST /api/auth/login`).
-- `MOTAWERI_DATA_DIR`: Persistent directory for atomic JSON state, isolated client workspaces, and verified source archives (defaults to `./.motaweri-data`).
-- **Modular AI Provider (`BANJAR_AI_PROVIDER`):**
-  - `gemini` (or `auto` when `GEMINI_API_KEY` is set): uses `@google/genai` Interactions API (`BANJAR_GEMINI_MODEL`, default `gemini-helium`).
-  - `local` (or `auto` when `LOCAL_AI_BASE_URL` + `LOCAL_AI_MODEL` are set without Gemini): calls any self-hosted OpenAI-compatible server (Ollama, llama.cpp, vLLM). MOTAWERI never claims a local model is running unless explicitly configured.
-  - When neither is configured, BANJAR transparently labels generated starter files as `fallback`.
-- `MOTAWERI_BUILD_WORKER_TOKEN`: Shared Bearer token authenticating isolated build worker callbacks (`POST /api/agent/jobs/:jobId/report-build`).
+## 2. Configure Environment (`.env`)
+Copy `.env.example` to `.env` and fill in your own values (never commit `.env`):
+- `OWNER_ACCESS_CODE`: Protects Owner sign-in (`POST /api/auth/login`).
+- `SESSION_SECRET`: Strong random string for signing user sessions.
+- `SOURCE_TOKEN_SECRET`: Strong random string for signing short-lived source archive tokens.
+- `GEMINI_API_KEY` (or `LOCAL_AI_BASE_URL` + `LOCAL_AI_MODEL` for Ollama/llama.cpp/vLLM).
+- `MOTAWERI_DOCKER_DEPS_NETWORK=bridge` (Stage 1 dependency preparation only; Stage 2 build is always forced to `--network none`).
+- `MOTAWERI_WORKER_TOKEN`: Populated in step 4 after registering a worker in the Owner Admin Panel.
 
-## 3. Isolated Build Pipeline
-1. After consultation and PRD approval, BANJAR generates validated source files inside `.motaweri-data/workspaces/<projectId>/<jobId>/` and packs a `.tar.gz` archive with a real `SHA-256` checksum.
-2. Static source checks run immediately. If no real Android/Website build worker has executed, job status stays honestly at **`BUILD_QUEUED`** (never `BUILDING` or `COMPLETED`).
-3. `.github/workflows/build-generated-project.yml` (or your own self-hosted Docker/Linux worker) downloads the verified `.tar.gz`, verifies SHA-256, blocks path traversal/symlinks on extraction, runs real Gradle/Vite builds and tests, and uploads artifacts + `build-report.json`.
+## 3. Build Images & Start the Stack
+```bash
+# Build Website Builder, Android Builder, Server, and Worker images
+./scripts/self-hosted.sh build-images
 
-## 4. Persistence, Recovery & Backups
-- All accounts, projects, jobs, checkpoints, messages, and quotas are written atomically (temp file + rename) to `$MOTAWERI_DATA_DIR/motaweri-state.json`.
-- On restart, any job interrupted during `GENERATING_CODE`, `BUILDING`, or `TESTING` is recovered cleanly as `PAUSED` with a checkpoint so it can be resumed or retried.
-- **Backups:** Periodically snapshot the entire `$MOTAWERI_DATA_DIR` directory (e.g., `tar -czf motaweri-backup-$(date +%F).tar.gz .motaweri-data`).
+# Verify tools and non-root isolation inside builder images
+./scripts/self-hosted.sh verify-images
 
-## 5. Updates & Security Checklist
-- Keep `OWNER_ACCESS_CODE`, `SESSION_SECRET`, `GEMINI_API_KEY`, and `MOTAWERI_BUILD_WORKER_TOKEN` exclusively in server environment variables (never in client bundles or generated client projects).
-- Serve behind a TLS reverse proxy (Caddy or Nginx) for public HTTPS access from Android devices.
-- Pull updates, run `bun install && bun run lint && bun run build`, then restart the server process.
+# Start the server first
+docker compose up -d motaweri-server
+
+# Verify server health
+curl -fsS http://127.0.0.1:3000/api/health
+```
+
+Register a worker in the web UI (**Owner Admin Panel → Build Workers**), copy the one-time `mwk_...` token into `MOTAWERI_WORKER_TOKEN` in `.env`, then start the worker:
+```bash
+docker compose up -d motaweri-worker
+./scripts/self-hosted.sh status
+```
+
+## 4. Persistent Volumes & Sibling Container Mounts
+- **`motaweri_data` (`/data`)**: Stores `motaweri-state.json`, atomic backup `motaweri-state.backup.json`, generated `workspaces/`, and verified `artifacts/`.
+- **`/var/lib/motaweri-worker`**: Bind-mounted at the **exact same path** on host and worker container so sibling Docker build containers can resolve `/workspace`, `/out`, and `/deps-cache` mounts cleanly.
+- The **web server never mounts `/var/run/docker.sock`**, and **untrusted build containers never mount `/var/run/docker.sock` or platform secrets**.
+
+## 5. Stop, Logs, Backup & Restore
+```bash
+# View live logs
+./scripts/self-hosted.sh logs motaweri-server
+./scripts/self-hosted.sh logs motaweri-worker
+
+# Graceful stop
+./scripts/self-hosted.sh down
+
+# Create timestamped SHA-256 verified backup of /data volume
+./scripts/self-hosted.sh backup
+
+# Restore backup (stops services, restores /data, fixes UID 1000 ownership, restarts)
+./scripts/self-hosted.sh restore motaweri-backup-YYYYMMDD-HHMMSS.tar.gz
+```
+
+## 6. Recovery Behavior on Restart
+- `GENERATING_CODE` interrupted by server restart transitions safely to `PAUSED` with a checkpoint.
+- `BUILDING`/`TESTING` with an unexpired worker lease keeps the lease so a healthy running worker can finish and deliver.
+- Expired leases are automatically re-queued while `buildAttempts < maxBuildAttempts`, or marked `FAILED` honestly once attempts are exhausted.
+- Artifact uploads use deterministic idempotency keys (`X-Callback-Id`), preventing duplicate artifact entries on retry.
+- `COMPLETED` is blocked until SHA-256 verification on disk succeeds.
+
+## 7. Running Without Docker Compose (Direct Node.js)
+```bash
+npm install
+npm run build
+NODE_ENV=production PORT=3000 npm run start
+```
+In another terminal on a Docker-enabled host:
+```bash
+MOTAWERI_SERVER_URL="http://127.0.0.1:3000" \
+MOTAWERI_WORKER_TOKEN="mwk_..." \
+npm run worker
+```

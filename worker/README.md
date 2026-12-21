@@ -28,8 +28,10 @@ docker build -f worker/Dockerfile.android -t motaweri-builder-android:latest wor
 export MOTAWERI_SERVER_URL="https://your-motaweri-server.example"
 export MOTAWERI_WORKER_NAME="home-linux-worker-1"
 export MOTAWERI_WORKER_TOKEN="mwk_..."
-export MOTAWERI_DOCKER_NETWORK="none"   # Default: no outbound internet during build
-# Optional: set MOTAWERI_DOCKER_NETWORK="bridge" ONLY if builds must fetch uncached npm/Gradle packages.
+# Stage 1 (dependency prep only) allows bridge or none; Stage 2 (build/test) is always forced to none.
+export MOTAWERI_DOCKER_DEPS_NETWORK="bridge"
+export MOTAWERI_DEPS_TIMEOUT_SEC="420"
+export MOTAWERI_BUILD_TIMEOUT_SEC="900"
 npm run worker
 ```
 

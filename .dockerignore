@@ -6,3 +6,7 @@ android-app
 .env
 .env.*
 !.env.example
+.motaweri-data
+.motaweri-worker
+tests
+

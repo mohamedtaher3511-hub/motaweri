@@ -28,6 +28,10 @@ import {
   FileText,
   Sliders,
   Download,
+  Terminal,
+  Clock,
+  AlertCircle,
+  Activity,
 } from 'lucide-react';
 
 interface OwnerAdminPanelProps {
@@ -48,6 +52,17 @@ interface QueueSummary {
   paused: number;
   failed: number;
   completed: number;
+}
+
+interface ServerHealthInfo {
+  status: string;
+  version: string;
+  workerProtocol?: string;
+  workersOnline?: number;
+  workersUnavailable?: number;
+  queuedJobs?: number;
+  activeBuilds?: number;
+  serverTime?: string;
 }
 
 export const OwnerAdminPanel: React.FC<OwnerAdminPanelProps> = ({
@@ -78,6 +93,8 @@ export const OwnerAdminPanel: React.FC<OwnerAdminPanelProps> = ({
   const [copiedToken, setCopiedToken] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [serverHealth, setServerHealth] = useState<ServerHealthInfo | null>(null);
+  const [expandedLogsJobId, setExpandedLogsJobId] = useState<string | null>(null);
 
   const loadAdminData = useCallback(async () => {
     if (!authToken) return;
@@ -105,10 +122,22 @@ export const OwnerAdminPanel: React.FC<OwnerAdminPanelProps> = ({
       }
       if (hRes.ok) {
         const hData = await hRes.json();
+        setServerHealth({
+          status: hData.status || 'UNKNOWN',
+          version: hData.version || '—',
+          workerProtocol: hData.workerProtocol,
+          workersOnline: hData.workersOnline ?? 0,
+          workersUnavailable: hData.workersUnavailable ?? 0,
+          queuedJobs: hData.queuedJobs ?? 0,
+          activeBuilds: hData.activeBuilds ?? 0,
+          serverTime: hData.serverTime,
+        });
         if (hData.buildLimits) {
           setLimits(hData.buildLimits);
           setLimitsDraft((prev) => prev || hData.buildLimits);
         }
+      } else {
+        setServerHealth({ status: `HTTP_${hRes.status}`, version: '—' });
       }
     } catch (err: any) {
       if (err?.name === 'AbortError' || err instanceof TypeError) {
@@ -217,6 +246,45 @@ export const OwnerAdminPanel: React.FC<OwnerAdminPanelProps> = ({
     } catch {
       setStatusMessage(`حدث خطأ أثناء تنزيل ${filename}.`);
     }
+  };
+
+  const handleDownloadArtifact = async (downloadUrl: string, fileName: string) => {
+    if (!authToken) return;
+    setStatusMessage(null);
+    try {
+      const res = await fetch(downloadUrl, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!res.ok) {
+        setStatusMessage(`تعذر تحميل الحزمة ${fileName} (HTTP ${res.status}).`);
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setStatusMessage(`تم بدء تنزيل ${fileName} (تم التحقق منه على الخادم).`);
+    } catch {
+      setStatusMessage(`حدث خطأ أثناء تنزيل ${fileName}.`);
+    }
+  };
+
+  const formatJobDuration = (job: ProjectJob): string => {
+    const startMs = new Date(job.lease?.claimedAt || job.createdAt).getTime();
+    const endMs = new Date(job.completedAt || job.updatedAt).getTime();
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) {
+      return '—';
+    }
+    const sec = Math.max(0, Math.round((endMs - startMs) / 1000));
+    if (sec < 60) return `${sec}ث`;
+    const min = Math.floor(sec / 60);
+    const rem = sec % 60;
+    return `${min}د ${rem}ث`;
   };
 
   const androidCount = projects.filter((p) => p.platform === 'ANDROID').length;
@@ -329,8 +397,26 @@ export const OwnerAdminPanel: React.FC<OwnerAdminPanelProps> = ({
         </div>
       </div>
 
-      {/* Quotas & Storage Overview */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      {/* Quotas, Server Health & Storage Overview */}
+      <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 flex items-center gap-3">
+          <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+            serverHealth?.status === 'OK'
+              ? 'bg-emerald-500/10 text-emerald-400'
+              : 'bg-red-500/10 text-red-400'
+          }`}>
+            <Activity className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <span className="text-xs text-slate-400 block">حالة الخادم والعمال</span>
+            <span className="font-mono font-bold text-slate-100 text-xs block truncate">
+              {serverHealth?.status || '—'} · v{serverHealth?.version || '—'}
+            </span>
+            <span className="text-[11px] text-slate-500 font-mono block">
+              Online: {serverHealth?.workersOnline ?? 0} · Active: {serverHealth?.activeBuilds ?? 0}
+            </span>
+          </div>
+        </div>
         {quotas && (
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-amber-500/10 text-amber-400 flex items-center justify-center shrink-0">
@@ -495,66 +581,124 @@ export const OwnerAdminPanel: React.FC<OwnerAdminPanelProps> = ({
           {queueJobs.length === 0 ? (
             <div className="p-6 text-center text-xs text-slate-500">لا توجد مهام بناء مسجلة بعد.</div>
           ) : (
-            queueJobs.slice(0, 15).map((job) => (
-              <div key={job.id} className="p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs">
-                <div className="min-w-0 space-y-1">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-mono font-bold text-slate-200">{job.id}</span>
-                    <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-slate-800 text-amber-300 border border-slate-700">
-                      {job.status}
-                    </span>
-                    <span className="text-[11px] text-slate-500 font-mono">
-                      {job.spec?.targetPlatform || '—'}
-                    </span>
-                    {job.buildAttempts ? (
-                      <span className="text-[11px] text-slate-400 font-mono">
-                        attempt {job.buildAttempts}/{job.maxBuildAttempts || limits?.maxBuildAttempts || 3}
-                      </span>
-                    ) : null}
-                  </div>
-                  <div className="text-[11px] text-slate-400 truncate">{job.currentStepMessage}</div>
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  {job.testReport && onViewTestReport && (
-                    <button
-                      onClick={() => onViewTestReport(job)}
-                      className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
-                    >
-                      <FileText className="w-3.5 h-3.5" />
-                      <span>التقرير</span>
-                    </button>
-                  )}
-                  {(job.status === 'FAILED' || job.status === 'PAUSED') && onRetryJob && (
-                    <button
-                      onClick={() => void onRetryJob(job.id).then(loadAdminData)}
-                      className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/30 flex items-center gap-1 cursor-pointer"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      <span>إعادة البناء</span>
-                    </button>
-                  )}
-                  {job.status !== 'COMPLETED' && job.status !== 'FAILED' && onTogglePauseJob && (
-                    <button
-                      onClick={() => void onTogglePauseJob(job.id).then(loadAdminData)}
-                      className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
-                    >
-                      {job.status === 'PAUSED' ? (
-                        <>
-                          <Play className="w-3.5 h-3.5 text-emerald-400" />
-                          <span>استئناف</span>
-                        </>
-                      ) : (
-                        <>
-                          <Pause className="w-3.5 h-3.5 text-amber-400" />
-                          <span>إيقاف</span>
-                        </>
+            queueJobs.slice(0, 15).map((job) => {
+              const verifiedArtifacts = (job.artifacts || []).filter((a) => Boolean(a.downloadUrl && a.sha256));
+              const logsOpen = expandedLogsJobId === job.id;
+              return (
+                <div key={job.id} className="p-4 space-y-2.5 text-xs">
+                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-mono font-bold text-slate-200">{job.id}</span>
+                        <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-slate-800 text-amber-300 border border-slate-700">
+                          {job.status}
+                        </span>
+                        <span className="text-[11px] text-slate-500 font-mono">
+                          {job.spec?.targetPlatform || '—'}
+                        </span>
+                        {job.buildAttempts ? (
+                          <span className="text-[11px] text-slate-400 font-mono">
+                            attempt {job.buildAttempts}/{job.maxBuildAttempts || limits?.maxBuildAttempts || 3}
+                          </span>
+                        ) : null}
+                        <span className="text-[11px] text-slate-400 font-mono flex items-center gap-1">
+                          <Clock className="w-3 h-3 text-slate-500" />
+                          {formatJobDuration(job)}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 truncate">{job.currentStepMessage}</div>
+                      {job.error && (
+                        <div className="text-[11px] text-red-300 bg-red-500/10 border border-red-500/20 rounded-lg px-2.5 py-1.5 flex items-start gap-1.5">
+                          <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span className="break-words">{job.error}</span>
+                        </div>
                       )}
-                    </button>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => setExpandedLogsJobId(logsOpen ? null : job.id)}
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
+                      >
+                        <Terminal className="w-3.5 h-3.5 text-sky-400" />
+                        <span>السجلات ({job.workerLogs?.length || 0})</span>
+                      </button>
+                      {job.testReport && onViewTestReport && (
+                        <button
+                          onClick={() => onViewTestReport(job)}
+                          className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
+                        >
+                          <FileText className="w-3.5 h-3.5" />
+                          <span>التقرير</span>
+                        </button>
+                      )}
+                      {(job.status === 'FAILED' || job.status === 'PAUSED') && onRetryJob && (
+                        <button
+                          onClick={() => void onRetryJob(job.id).then(loadAdminData)}
+                          className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/30 flex items-center gap-1 cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>إعادة البناء</span>
+                        </button>
+                      )}
+                      {job.status !== 'COMPLETED' && job.status !== 'FAILED' && onTogglePauseJob && (
+                        <button
+                          onClick={() => void onTogglePauseJob(job.id).then(loadAdminData)}
+                          className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
+                        >
+                          {job.status === 'PAUSED' ? (
+                            <>
+                              <Play className="w-3.5 h-3.5 text-emerald-400" />
+                              <span>استئناف</span>
+                            </>
+                          ) : (
+                            <>
+                              <Pause className="w-3.5 h-3.5 text-amber-400" />
+                              <span>إيقاف</span>
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {verifiedArtifacts.length > 0 && (
+                    <div className="flex items-center gap-2 flex-wrap pt-1">
+                      <span className="text-[11px] text-slate-500">ملفات تم التحقق منها:</span>
+                      {verifiedArtifacts.map((art) => (
+                        <button
+                          key={`${job.id}-${art.kind}-${art.sha256.slice(0, 8)}`}
+                          type="button"
+                          onClick={() => void handleDownloadArtifact(art.downloadUrl, art.fileName)}
+                          className="px-2.5 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-mono text-[11px] flex items-center gap-1.5 cursor-pointer"
+                          title={`SHA-256: ${art.sha256} (${art.verifiedBy})`}
+                        >
+                          <Download className="w-3 h-3" />
+                          <span>{art.kind}</span>
+                          <span className="text-emerald-200/70">{art.sizeMb} MB</span>
+                          {art.signed !== undefined && (
+                            <span className={art.signed ? 'text-emerald-300' : 'text-amber-300'}>
+                              ({art.signed ? 'signed' : 'unsigned'})
+                            </span>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {logsOpen && (
+                    <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 font-mono text-[11px] text-slate-300 max-h-56 overflow-y-auto" dir="ltr">
+                      {job.workerLogs && job.workerLogs.length > 0 ? (
+                        <pre className="whitespace-pre-wrap break-all">{job.workerLogs.join('\n')}</pre>
+                      ) : (
+                        <span className="text-slate-500">No worker execution logs recorded yet for this job.</span>
+                      )}
+                    </div>
                   )}
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </div>

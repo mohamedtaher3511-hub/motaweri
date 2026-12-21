@@ -1,0 +1,95 @@
+# MOTAWERI — Self-Hosted Docker Compose Stack (Server + Isolated Build Worker)
+# Zero mandatory paid cloud services. All secrets are supplied via your local .env file.
+#
+# Quick start on a Linux host with Docker Engine + Compose v2:
+#   1. cp .env.example .env   # fill in SESSION_SECRET, SOURCE_TOKEN_SECRET, OWNER_ACCESS_CODE, AI key (optional)
+#   2. docker compose --profile images build
+#   3. docker compose up -d motaweri-server
+#   4. Sign in as OWNER -> Owner Admin Panel -> register a worker -> copy mwk_... into MOTAWERI_WORKER_TOKEN in .env
+#   5. docker compose up -d motaweri-worker
+#
+# Note: Build worker mounts /var/run/docker.sock ONLY on the orchestrator process so it can spawn
+# locked-down sibling containers. Untrusted build containers NEVER mount docker.sock or host secrets.
+
+services:
+  motaweri-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: motaweri-server:latest
+    container_name: motaweri-server
+    restart: unless-stopped
+    ports:
+      - "${MOTAWERI_HTTP_PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      MOTAWERI_DATA_DIR: /data
+      BANJAR_AI_PROVIDER: ${BANJAR_AI_PROVIDER:-auto}
+      BANJAR_GEMINI_MODEL: ${BANJAR_GEMINI_MODEL:-gemini-helium}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      LOCAL_AI_BASE_URL: ${LOCAL_AI_BASE_URL:-}
+      LOCAL_AI_MODEL: ${LOCAL_AI_MODEL:-}
+      LOCAL_AI_API_KEY: ${LOCAL_AI_API_KEY:-}
+      OWNER_ACCESS_CODE: ${OWNER_ACCESS_CODE:-}
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      SOURCE_TOKEN_SECRET: ${SOURCE_TOKEN_SECRET:-}
+      MOTAWERI_BUILD_WORKER_TOKEN: ${MOTAWERI_BUILD_WORKER_TOKEN:-}
+    volumes:
+      - motaweri_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  motaweri-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    image: motaweri-worker:latest
+    container_name: motaweri-worker
+    restart: unless-stopped
+    depends_on:
+      motaweri-server:
+        condition: service_healthy
+    environment:
+      MOTAWERI_SERVER_URL: ${MOTAWERI_WORKER_SERVER_URL:-http://motaweri-server:3000}
+      MOTAWERI_WORKER_NAME: ${MOTAWERI_WORKER_NAME:-docker-worker-1}
+      MOTAWERI_WORKER_TOKEN: ${MOTAWERI_WORKER_TOKEN:-${MOTAWERI_BUILD_WORKER_TOKEN:-}}
+      MOTAWERI_WORKER_POLL_MS: ${MOTAWERI_WORKER_POLL_MS:-5000}
+      MOTAWERI_WORKER_HEARTBEAT_MS: ${MOTAWERI_WORKER_HEARTBEAT_MS:-25000}
+      MOTAWERI_WORKER_DIR: /var/lib/motaweri-worker
+      MOTAWERI_DOCKER_ANDROID_IMAGE: ${MOTAWERI_DOCKER_ANDROID_IMAGE:-motaweri-builder-android:latest}
+      MOTAWERI_DOCKER_WEBSITE_IMAGE: ${MOTAWERI_DOCKER_WEBSITE_IMAGE:-motaweri-builder-website:latest}
+      MOTAWERI_DOCKER_DEPS_NETWORK: ${MOTAWERI_DOCKER_DEPS_NETWORK:-bridge}
+      MOTAWERI_DOCKER_CPUS: ${MOTAWERI_DOCKER_CPUS:-2}
+      MOTAWERI_DOCKER_MEMORY: ${MOTAWERI_DOCKER_MEMORY:-4g}
+      MOTAWERI_DOCKER_PIDS: ${MOTAWERI_DOCKER_PIDS:-256}
+      MOTAWERI_DEPS_TIMEOUT_SEC: ${MOTAWERI_DEPS_TIMEOUT_SEC:-420}
+      MOTAWERI_BUILD_TIMEOUT_SEC: ${MOTAWERI_BUILD_TIMEOUT_SEC:-900}
+      MOTAWERI_MAX_ARTIFACT_MB: ${MOTAWERI_MAX_ARTIFACT_MB:-100}
+    volumes:
+      # Same host path mount is required so sibling Docker containers resolve bind mounts correctly
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${MOTAWERI_WORKER_DIR:-/var/lib/motaweri-worker}:/var/lib/motaweri-worker
+
+  # Build-only image definitions (never started as long-running services)
+  builder-website:
+    profiles: ["images"]
+    build:
+      context: ./worker
+      dockerfile: Dockerfile.website
+    image: ${MOTAWERI_DOCKER_WEBSITE_IMAGE:-motaweri-builder-website:latest}
+
+  builder-android:
+    profiles: ["images"]
+    build:
+      context: ./worker
+      dockerfile: Dockerfile.android
+    image: ${MOTAWERI_DOCKER_ANDROID_IMAGE:-motaweri-builder-android:latest}
+
+volumes:
+  motaweri_data:
+    driver: local
