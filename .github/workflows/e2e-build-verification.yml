@@ -80,6 +80,17 @@ jobs:
           done
           curl -fsS http://127.0.0.1:3000/api/health
 
+      - name: Resolve isolated dependency proxy address
+        run: |
+          set -euo pipefail
+          PROXY_IP="$(docker inspect -f '{{(index .NetworkSettings.Networks "motaweri-deps").IPAddress}}' motaweri-deps-proxy)"
+          if [ -z "$PROXY_IP" ]; then
+            echo "ERROR: Could not resolve motaweri-deps-proxy IP on motaweri-deps"
+            exit 1
+          fi
+          echo "E2E_DEPS_PROXY_IP=$PROXY_IP" >> "$GITHUB_ENV"
+          echo "Resolved isolated dependency proxy address."
+
       - name: Preflight restricted npm registry egress through proxy
         run: |
           set -euo pipefail
