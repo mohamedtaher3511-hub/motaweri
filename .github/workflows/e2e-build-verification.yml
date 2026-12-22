@@ -80,18 +80,6 @@ jobs:
           done
           curl -fsS http://127.0.0.1:3000/api/health
 
-      - name: Allow Stage 1 containers to reach motaweri-deps-proxy:3128 only (keep ICC disabled)
-        run: |
-          set -euo pipefail
-          PROXY_IP="$(docker inspect -f '{{(index .NetworkSettings.Networks "motaweri-deps").IPAddress}}' motaweri-deps-proxy)"
-          if [ -z "$PROXY_IP" ]; then
-            echo "ERROR: Could not resolve motaweri-deps-proxy IP on motaweri-deps"
-            exit 1
-          fi
-          echo "E2E_DEPS_PROXY_IP=$PROXY_IP" >> "$GITHUB_ENV"
-          sudo iptables -I DOCKER-USER 1 -s 172.30.0.0/24 -d "$PROXY_IP" -p tcp --dport 3128 -j ACCEPT
-          echo "Applied narrow DOCKER-USER allow rule to motaweri-deps-proxy:3128 only."
-
       - name: Preflight restricted npm registry egress through proxy
         run: |
           set -euo pipefail
@@ -146,13 +134,10 @@ jobs:
           path: e2e-logs/
           retention-days: 7
 
-      - name: Cleanup containers, volumes, iptables rule, and temp workspace
+      - name: Cleanup containers, volumes, and temp workspace
         if: always()
         run: |
           docker compose down -v --remove-orphans || true
-          if [ -n "${E2E_DEPS_PROXY_IP:-}" ]; then
-            sudo iptables -D DOCKER-USER -s 172.30.0.0/24 -d "$E2E_DEPS_PROXY_IP" -p tcp --dport 3128 -j ACCEPT || true
-          fi
           sudo rm -rf "$MOTAWERI_WORKER_DIR" || true
 
   e2e-android-verification:
