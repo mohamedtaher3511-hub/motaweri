@@ -58,11 +58,11 @@ services:
     image: tecnativa/docker-socket-proxy:0.3.0
     container_name: motaweri-docker-proxy
     restart: unless-stopped
-    read_only: true
+    # This image generates haproxy.cfg beside its bundled template at startup.
+    # Keep /run and /tmp ephemeral without masking /usr/local/etc/haproxy.
     tmpfs:
       - /run:rw,nosuid,noexec,size=32m
       - /tmp:rw,nosuid,noexec,size=32m
-      - /usr/local/etc/haproxy:rw,nosuid,noexec,size=1m
     security_opt:
       - no-new-privileges:true
     environment:
