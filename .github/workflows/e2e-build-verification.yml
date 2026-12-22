@@ -95,15 +95,15 @@ jobs:
       - name: Preflight restricted npm registry egress through proxy
         run: |
           set -euo pipefail
-          test -n "\${E2E_DEPS_PROXY_IP:-}"
+          test -n "${E2E_DEPS_PROXY_IP:-}"
           echo "Testing the isolated network and proxy path used by the real worker..."
           docker run --rm --network motaweri-deps \
-            --env "HTTP_PROXY=http://\${E2E_DEPS_PROXY_IP}:3128" \
-            --env "HTTPS_PROXY=http://\${E2E_DEPS_PROXY_IP}:3128" \
-            --env "http_proxy=http://\${E2E_DEPS_PROXY_IP}:3128" \
-            --env "https_proxy=http://\${E2E_DEPS_PROXY_IP}:3128" \
-            --env "npm_config_proxy=http://\${E2E_DEPS_PROXY_IP}:3128" \
-            --env "npm_config_https_proxy=http://\${E2E_DEPS_PROXY_IP}:3128" \
+            --env "HTTP_PROXY=http://${E2E_DEPS_PROXY_IP}:3128" \
+            --env "HTTPS_PROXY=http://${E2E_DEPS_PROXY_IP}:3128" \
+            --env "http_proxy=http://${E2E_DEPS_PROXY_IP}:3128" \
+            --env "https_proxy=http://${E2E_DEPS_PROXY_IP}:3128" \
+            --env "npm_config_proxy=http://${E2E_DEPS_PROXY_IP}:3128" \
+            --env "npm_config_https_proxy=http://${E2E_DEPS_PROXY_IP}:3128" \
             --entrypoint npm motaweri-builder-website:latest \
             ping --fetch-retries=0 --fetch-timeout=20000
       - name: Register ephemeral build worker & start motaweri-worker
@@ -111,20 +111,20 @@ jobs:
           set -euo pipefail
           OWNER_TOKEN="$(curl -fsS -X POST http://127.0.0.1:3000/api/auth/login \
             -H 'Content-Type: application/json' \
-            -d "{\"userId\":\"usr_owner\",\"passcode\":\"\${OWNER_ACCESS_CODE}\"}" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.token||'');")"
+            -d "{\"userId\":\"usr_owner\",\"passcode\":\"${OWNER_ACCESS_CODE}\"}" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.token||'');")"
           WORKER_TOKEN="$(curl -fsS -X POST http://127.0.0.1:3000/api/owner/workers \
-            -H "Authorization: Bearer \${OWNER_TOKEN}" \
+            -H "Authorization: Bearer ${OWNER_TOKEN}" \
             -H 'Content-Type: application/json' \
             -d '{"name":"ci-docker-worker-1","supportedPlatforms":["WEBSITE"]}' | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.token||'');")"
-          echo "::add-mask::\${OWNER_TOKEN}"
-          echo "::add-mask::\${WORKER_TOKEN}"
-          if [ -z "\${WORKER_TOKEN}" ]; then
+          echo "::add-mask::${OWNER_TOKEN}"
+          echo "::add-mask::${WORKER_TOKEN}"
+          if [ -z "${WORKER_TOKEN}" ]; then
             echo "ERROR: Failed to register worker token"
             exit 1
           fi
-          echo "MOTAWERI_WORKER_TOKEN=\${WORKER_TOKEN}" >> "$GITHUB_ENV"
+          echo "MOTAWERI_WORKER_TOKEN=${WORKER_TOKEN}" >> "$GITHUB_ENV"
           # Use the resolved proxy IP to avoid Docker DNS alias differences inside nested build containers.
-          MOTAWERI_WORKER_TOKEN="\${WORKER_TOKEN}" MOTAWERI_DEPS_PROXY_URL="http://\${E2E_DEPS_PROXY_IP}:3128" docker compose up -d motaweri-worker
+          MOTAWERI_WORKER_TOKEN="${WORKER_TOKEN}" MOTAWERI_DEPS_PROXY_URL="http://${E2E_DEPS_PROXY_IP}:3128" docker compose up -d motaweri-worker
       - name: Run full real Website E2E verification against Docker Worker
         env:
           E2E_SERVER_URL: http://127.0.0.1:3000
