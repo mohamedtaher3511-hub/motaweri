@@ -494,9 +494,9 @@ async function runWebsiteBuild(
   const depsScript = `
 set -euo pipefail
 if [ -f package-lock.json ]; then
-  npm ci --include=dev --ignore-scripts --no-audit --no-fund --prefer-offline --fetch-retries=2 --fetch-timeout=60000
+  npm ci --include=dev --ignore-scripts --no-audit --no-fund --prefer-offline --fetch-retries=2 --fetch-timeout=60000 --loglevel=verbose
 else
-  npm install --include=dev --ignore-scripts --no-audit --no-fund --prefer-offline --fetch-retries=2 --fetch-timeout=60000
+  npm install --include=dev --ignore-scripts --no-audit --no-fund --prefer-offline --fetch-retries=2 --fetch-timeout=60000 --loglevel=verbose
 fi
 echo "[stage1] npm dependencies prepared (devDependencies included, lifecycle scripts disabled)"
 `.trim();
