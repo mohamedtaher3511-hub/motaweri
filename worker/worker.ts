@@ -494,7 +494,7 @@ async function runWebsiteBuild(
   const depsScript = `
 set -euo pipefail
 if [ -f package-lock.json ]; then
-  npm ci --include=dev --ignore-scripts --no-audit --no-fund --prefer-offline --fetch-retries=2 --fetch-timeout=60000 --loglevel=verbose
+  npm ci --include=dev --ignore-scripts --no-audit --no-fund --prefer-offline --fetch-retries=0 --fetch-timeout=20000 --loglevel=verbose
 else
   npm install --include=dev --ignore-scripts --no-audit --no-fund --prefer-offline --fetch-retries=2 --fetch-timeout=60000 --loglevel=verbose
 fi
@@ -525,7 +525,8 @@ echo "[stage1] npm dependencies prepared (devDependencies included, lifecycle sc
     throw new Error('Website dependency preparation aborted');
   }
   if (depsResult.timedOut) {
-    throw new Error(`Website dependency preparation timed out after ${depsTimeoutSec}s`);
+    const diagnosticTail = depsResult.logs.slice(-80).join(' | ');
+    throw new Error(`Website dependency preparation timed out after ${depsTimeoutSec}s. Captured npm output: ${diagnosticTail || 'none; npm process produced no output before timeout'}`);
   }
   if (depsResult.exitCode !== 0) {
     throw new Error(`Website dependency installation failed (exit ${depsResult.exitCode}); aborting build honestly.`);
