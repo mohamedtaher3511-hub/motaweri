@@ -387,69 +387,122 @@ export async function runContainerWithTimeout(
   timeoutSeconds: number,
   abortSignal?: AbortSignal
 ): Promise<DockerExecutionResult> {
-  return new Promise((resolve) => {
-    const logs: string[] = [];
-    const maxLines = 400;
-    const pushLines = (chunk: Buffer) => {
-      const text = chunk.toString('utf8');
-      for (const line of text.split(/\r?\n/)) {
-        const trimmed = redactSecrets(line.trim());
-        if (trimmed) {
-          logs.push(trimmed.slice(0, 800));
-          if (logs.length > maxLines) logs.shift();
-        }
+  const logs: string[] = [];
+  const pushText = (value: string) => {
+    for (const line of String(value || '').split(/\r?\n/)) {
+      const trimmed = redactSecrets(line.trim());
+      if (trimmed) {
+        logs.push(trimmed.slice(0, 800));
+        if (logs.length > 400) logs.shift();
       }
-    };
-
-    const child = spawn('docker', args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    let timedOut = false;
-    let aborted = false;
-
-    const killContainer = () => {
-      spawnSync('docker', ['rm', '-f', containerName], { timeout: 10_000, stdio: 'ignore' });
-      try {
-        child.kill('SIGKILL');
-      } catch {}
-    };
-
-    const onAbort = () => {
-      aborted = true;
-      logs.push('[MOTAWERI WORKER] Build container aborted (lease lost or shutdown requested).');
-      killContainer();
-    };
-
-    if (abortSignal) {
-      if (abortSignal.aborted) {
-        onAbort();
-        return resolve({ exitCode: 130, timedOut: false, aborted: true, logs });
-      }
-      abortSignal.addEventListener('abort', onAbort, { once: true });
     }
+  };
+  const runSync = (commandArgs: string[], label: string) => {
+    const result = spawnSync('docker', commandArgs, {
+      encoding: 'utf8',
+      timeout: 30_000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    if (result.error || result.status !== 0) {
+      pushText(result.stderr || result.error?.message || `docker ${label} failed (exit ${result.status})`);
+      return false;
+    }
+    pushText(result.stdout || '');
+    return true;
+  };
 
+  // Avoid `docker run`'s attach-before-start handshake through the HTTP policy proxy.
+  // Create and start explicitly, then wait and fetch logs through separately authorized API calls.
+  const createArgs = [...args];
+  if (createArgs[0] !== 'run') {
+    pushText('Invalid Docker invocation: expected docker run arguments.');
+    return { exitCode: 1, timedOut: false, aborted: false, logs };
+  }
+  createArgs[0] = 'create';
+  const rmIndex = createArgs.indexOf('--rm');
+  if (rmIndex >= 0) createArgs.splice(rmIndex, 1);
+
+  if (abortSignal?.aborted) {
+    return { exitCode: 130, timedOut: false, aborted: true, logs };
+  }
+  const created = spawnSync('docker', createArgs, {
+    encoding: 'utf8',
+    timeout: 30_000,
+    maxBuffer: 1024 * 1024,
+  });
+  if (created.error || created.status !== 0 || !created.stdout?.trim()) {
+    pushText(created.stderr || created.error?.message || 'docker create failed without returning a container ID');
+    return { exitCode: 1, timedOut: false, aborted: false, logs };
+  }
+  const containerId = created.stdout.trim().split(/\s+/).pop() || containerName;
+  pushText(`[MOTAWERI WORKER] Created build container ${containerId.slice(0, 12)}; starting explicitly.`);
+
+  const removeContainer = () => {
+    spawnSync('docker', ['rm', '-f', containerId], { timeout: 10_000, stdio: 'ignore' });
+  };
+  const onAbort = () => {
+    spawnSync('docker', ['kill', containerId], { timeout: 10_000, stdio: 'ignore' });
+  };
+  if (abortSignal) abortSignal.addEventListener('abort', onAbort, { once: true });
+
+  if (!runSync(['start', containerId], 'start')) {
+    if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
+    removeContainer();
+    return { exitCode: 1, timedOut: false, aborted: false, logs };
+  }
+
+  let timedOut = false;
+  let aborted = false;
+  const waitChild = spawn('docker', ['wait', containerId], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let waitOutput = '';
+  waitChild.stdout?.on('data', (chunk: Buffer) => { waitOutput += chunk.toString('utf8'); });
+  waitChild.stderr?.on('data', pushText);
+
+  const outcome = await new Promise<{ code: number | null; error?: Error }>((resolve) => {
     const timer = setTimeout(() => {
       timedOut = true;
-      logs.push(`[MOTAWERI WORKER] Build container timed out after ${timeoutSeconds}s — terminating.`);
-      killContainer();
+      pushText(`[MOTAWERI WORKER] Build container timed out after ${timeoutSeconds}s — terminating.`);
+      spawnSync('docker', ['kill', containerId], { timeout: 10_000, stdio: 'ignore' });
+      waitChild.kill('SIGKILL');
+      resolve({ code: 124 });
     }, Math.max(10, timeoutSeconds) * 1000);
-
-    const cleanupListeners = () => {
+    const abortHandler = () => {
+      aborted = true;
+      pushText('[MOTAWERI WORKER] Build container aborted (lease lost or shutdown requested).');
+      spawnSync('docker', ['kill', containerId], { timeout: 10_000, stdio: 'ignore' });
+      waitChild.kill('SIGKILL');
       clearTimeout(timer);
-      if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
+      resolve({ code: 130 });
     };
-
-    child.stdout?.on('data', pushLines);
-    child.stderr?.on('data', pushLines);
-
-    child.on('error', (err) => {
-      cleanupListeners();
-      logs.push(`[MOTAWERI WORKER] Docker spawn error: ${redactSecrets(err.message)}`);
-      resolve({ exitCode: 1, timedOut, aborted, logs });
+    abortSignal?.addEventListener('abort', abortHandler, { once: true });
+    waitChild.once('error', (error) => {
+      clearTimeout(timer);
+      abortSignal?.removeEventListener('abort', abortHandler);
+      resolve({ code: 1, error });
     });
-
-    child.on('close', (code) => {
-      cleanupListeners();
-      spawnSync('docker', ['rm', '-f', containerName], { timeout: 5000, stdio: 'ignore' });
-      resolve({ exitCode: timedOut ? 124 : aborted ? 130 : code ?? 1, timedOut, aborted, logs });
+    waitChild.once('close', (code) => {
+      clearTimeout(timer);
+      abortSignal?.removeEventListener('abort', abortHandler);
+      resolve({ code });
     });
   });
+
+  if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
+  if (outcome.error) pushText(outcome.error.message);
+  const logsResult = spawnSync('docker', ['logs', containerId], {
+    encoding: 'utf8',
+    timeout: 20_000,
+    maxBuffer: 8 * 1024 * 1024,
+  });
+  pushText(logsResult.stdout || '');
+  pushText(logsResult.stderr || '');
+  const parsedExit = Number(waitOutput.trim().split(/\s+/).pop());
+  removeContainer();
+
+  return {
+    exitCode: timedOut ? 124 : aborted ? 130 : Number.isFinite(parsedExit) ? parsedExit : outcome.code ?? 1,
+    timedOut,
+    aborted,
+    logs,
+  };
 }
