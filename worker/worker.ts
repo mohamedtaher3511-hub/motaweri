@@ -491,12 +491,15 @@ async function runWebsiteBuild(
     84
   );
 
+  const npmProxyFlag = config.depsProxyUrl ? `--https-proxy=${config.depsProxyUrl}` : '';
   const depsScript = `
 set -euo pipefail
+echo "[stage1] npm registry connectivity check (using configured HTTPS proxy when present)"
+npm ping --registry=https://registry.npmjs.org/ --fetch-retries=0 --fetch-timeout=20000 ${npmProxyFlag}
 if [ -f package-lock.json ]; then
-  npm ci --include=dev --ignore-scripts --no-audit --no-fund --prefer-offline --fetch-retries=0 --fetch-timeout=20000 --loglevel=verbose
+  npm ci --include=dev --ignore-scripts --no-audit --no-fund --prefer-offline --fetch-retries=0 --fetch-timeout=20000 --loglevel=verbose ${npmProxyFlag}
 else
-  npm install --include=dev --ignore-scripts --no-audit --no-fund --prefer-offline --fetch-retries=2 --fetch-timeout=60000 --loglevel=verbose
+  npm install --include=dev --ignore-scripts --no-audit --no-fund --prefer-offline --fetch-retries=0 --fetch-timeout=20000 --loglevel=verbose ${npmProxyFlag}
 fi
 echo "[stage1] npm dependencies prepared (devDependencies included, lifecycle scripts disabled)"
 `.trim();
