@@ -109,7 +109,8 @@ jobs:
             exit 1
           fi
           echo "MOTAWERI_WORKER_TOKEN=$WORKER_TOKEN" >> "$GITHUB_ENV"
-          docker compose up -d motaweri-worker
+          # GITHUB_ENV only affects subsequent steps; export the token to this compose invocation too.
+          MOTAWERI_WORKER_TOKEN="$WORKER_TOKEN" docker compose up -d motaweri-worker
 
       - name: Run full real Website E2E verification against Docker Worker
         env:
