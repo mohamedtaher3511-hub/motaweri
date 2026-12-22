@@ -502,9 +502,8 @@ if (isDirectEntry) {
     allowedWorkerDir,
     allowedDepsNetwork,
     onDecision: (d) => {
-      if (!d.allowed) {
-        console.warn(`[docker-policy] DENY ${d.method} ${d.path} reason=${d.reason}`);
-      }
+      const verdict = d.allowed ? 'ALLOW' : 'DENY';
+      console.log(`[docker-policy] ${new Date().toISOString()} ${verdict} ${d.method} ${d.path} reason=${d.reason}`);
     },
   });
   server.listen(listenPort, listenHost, () => {
