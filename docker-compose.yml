@@ -233,6 +233,7 @@ networks:
     internal: true
   # Dedicated Stage 1 dependency-prep network — INTERNAL ONLY + ICC disabled + IPv6 disabled.
   # Stage 1 containers have NO direct internet or DNS access; all HTTPS CONNECT traffic goes through motaweri-deps-proxy.
+  # Note: With enable_icc=false, host DOCKER-USER firewall must explicitly allow TCP 3128 from 172.30.0.0/24 to motaweri-deps-proxy IP only.
   motaweri_deps_net:
     name: motaweri-deps
     driver: bridge

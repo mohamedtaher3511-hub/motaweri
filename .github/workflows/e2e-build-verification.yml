@@ -1,0 +1,234 @@
+name: MOTAWERI Phase 3.2 E2E Build Verification
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'src/server/**'
+      - 'worker/**'
+      - 'tests/e2e-website.ts'
+      - 'docker-compose.yml'
+      - 'Dockerfile'
+      - 'Dockerfile.worker'
+      - 'android-app/**'
+      - '.github/workflows/e2e-build-verification.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: motaweri-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e-website-verification:
+    name: E2E Website Build (Full Docker + Phase 3.1 Policy & Egress Proxy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      MOTAWERI_WORKER_DIR: /tmp/motaweri-e2e-worker
+      MOTAWERI_HTTP_PORT: '3000'
+      MOTAWERI_DOCKER_DEPS_NETWORK: motaweri-deps
+      MOTAWERI_DEPS_ALLOWED_HOSTS: registry.npmjs.org,repo.maven.apache.org,dl.google.com,plugins.gradle.org,services.gradle.org
+      MOTAWERI_DOCKER_WEBSITE_IMAGE: motaweri-builder-website:latest
+      MOTAWERI_DOCKER_ANDROID_IMAGE: motaweri-builder-android:latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install host test dependencies
+        run: npm ci
+
+      - name: Prepare isolated temp worker directory & ephemeral secrets
+        run: |
+          set -euo pipefail
+          rm -rf "$MOTAWERI_WORKER_DIR"
+          mkdir -p "$MOTAWERI_WORKER_DIR"
+          sudo chown -R 1000:1000 "$MOTAWERI_WORKER_DIR"
+          SESSION_SECRET="$(openssl rand -hex 32)"
+          SOURCE_TOKEN_SECRET="$(openssl rand -hex 32)"
+          OWNER_ACCESS_CODE="$(openssl rand -hex 24)"
+          echo "SESSION_SECRET=$SESSION_SECRET" >> "$GITHUB_ENV"
+          echo "SOURCE_TOKEN_SECRET=$SOURCE_TOKEN_SECRET" >> "$GITHUB_ENV"
+          echo "OWNER_ACCESS_CODE=$OWNER_ACCESS_CODE" >> "$GITHUB_ENV"
+          echo "::add-mask::$SESSION_SECRET"
+          echo "::add-mask::$SOURCE_TOKEN_SECRET"
+          echo "::add-mask::$OWNER_ACCESS_CODE"
+
+      - name: Build MOTAWERI Server, Worker, and Website Builder images
+        run: |
+          set -euo pipefail
+          docker compose build motaweri-server motaweri-worker
+          docker compose --profile images build builder-website
+
+      - name: Start isolated server, socket-proxy, policy-proxy, and egress-proxy
+        run: |
+          set -euo pipefail
+          docker compose up -d motaweri-server docker-socket-proxy motaweri-docker-policy motaweri-deps-proxy
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/api/health > /dev/null; then
+              echo "motaweri-server is healthy"
+              break
+            fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:3000/api/health
+
+      - name: Allow Stage 1 containers to reach motaweri-deps-proxy:3128 only (keep ICC disabled)
+        run: |
+          set -euo pipefail
+          PROXY_IP="$(docker inspect -f '{{(index .NetworkSettings.Networks "motaweri-deps").IPAddress}}' motaweri-deps-proxy)"
+          if [ -z "$PROXY_IP" ]; then
+            echo "ERROR: Could not resolve motaweri-deps-proxy IP on motaweri-deps"
+            exit 1
+          fi
+          echo "E2E_DEPS_PROXY_IP=$PROXY_IP" >> "$GITHUB_ENV"
+          sudo iptables -I DOCKER-USER 1 -s 172.30.0.0/24 -d "$PROXY_IP" -p tcp --dport 3128 -j ACCEPT
+          echo "Applied narrow DOCKER-USER allow rule to motaweri-deps-proxy:3128 only."
+
+      - name: Register ephemeral build worker & start motaweri-worker
+        run: |
+          set -euo pipefail
+          OWNER_TOKEN="$(curl -fsS -X POST http://127.0.0.1:3000/api/auth/login \
+            -H 'Content-Type: application/json' \
+            -d "{\"userId\":\"usr_owner\",\"passcode\":\"${OWNER_ACCESS_CODE}\"}" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.token||'');")"
+          WORKER_TOKEN="$(curl -fsS -X POST http://127.0.0.1:3000/api/owner/workers \
+            -H "Authorization: Bearer ${OWNER_TOKEN}" \
+            -H 'Content-Type: application/json' \
+            -d '{"name":"ci-docker-worker-1","supportedPlatforms":["WEBSITE"]}' | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.token||'');")"
+          echo "::add-mask::$OWNER_TOKEN"
+          echo "::add-mask::$WORKER_TOKEN"
+          if [ -z "$WORKER_TOKEN" ]; then
+            echo "ERROR: Failed to register worker token"
+            exit 1
+          fi
+          echo "MOTAWERI_WORKER_TOKEN=$WORKER_TOKEN" >> "$GITHUB_ENV"
+          docker compose up -d motaweri-worker
+
+      - name: Run full real Website E2E verification against Docker Worker
+        env:
+          E2E_SERVER_URL: http://127.0.0.1:3000
+          E2E_TIMEOUT_MS: '480000'
+        run: npx tsx tests/e2e-website.ts
+
+      - name: Collect container logs on failure
+        if: failure()
+        run: |
+          mkdir -p e2e-logs
+          docker compose ps > e2e-logs/compose-ps.txt
+          docker compose logs --no-color > e2e-logs/compose-logs.txt
+
+      - name: Upload failure logs artifact
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: motaweri-e2e-website-failure-logs
+          path: e2e-logs/
+          retention-days: 7
+
+      - name: Cleanup containers, volumes, iptables rule, and temp workspace
+        if: always()
+        run: |
+          docker compose down -v --remove-orphans || true
+          if [ -n "${E2E_DEPS_PROXY_IP:-}" ]; then
+            sudo iptables -D DOCKER-USER -s 172.30.0.0/24 -d "$E2E_DEPS_PROXY_IP" -p tcp --dport 3128 -j ACCEPT || true
+          fi
+          sudo rm -rf "$MOTAWERI_WORKER_DIR" || true
+
+  e2e-android-verification:
+    name: E2E Android APK Build, Test, Lint, apksigner & Worker Upload
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK (API 35 & 36)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 platforms;android-36 build-tools;35.0.0 build-tools;36.0.0'
+
+      - name: Install Node dependencies for ephemeral verification server
+        run: npm ci
+
+      - name: Build, test, lint, and verify real Debug APK (android-app)
+        working-directory: android-app
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "ERROR: Expected APK not produced at $APK_PATH"
+            exit 1
+          fi
+          APKSIGNER="$(find "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "ERROR: apksigner binary not found in Android SDK build-tools"
+            exit 1
+          fi
+          "$APKSIGNER" verify --verbose "$APK_PATH" > apksigner-output.txt 2>&1
+          echo "APK_VERIFIED_SIGNED=true" >> "$GITHUB_ENV"
+          sha256sum "$APK_PATH" | awk '{print "APK_SHA256=" $1}' >> "$GITHUB_ENV"
+
+      - name: Upload real Android APK & verification output
+        uses: actions/upload-artifact@v4
+        with:
+          name: motaweri-e2e-android-debug-apk
+          path: |
+            android-app/app/build/outputs/apk/debug/app-debug.apk
+            android-app/apksigner-output.txt
+            android-app/app/build/reports/lint-results-debug.xml
+          retention-days: 7
+
+      - name: Upload and verify APK SHA-256 against ephemeral MOTAWERI Server
+        run: |
+          set -euo pipefail
+          DATA_DIR="$(mktemp -d)"
+          trap 'kill "${SRV_PID:-}" 2>/dev/null || true; rm -rf "$DATA_DIR"' EXIT
+          SESSION_SECRET="$(openssl rand -hex 32)"
+          SOURCE_TOKEN_SECRET="$(openssl rand -hex 32)"
+          OWNER_ACCESS_CODE="$(openssl rand -hex 24)"
+          echo "::add-mask::$SESSION_SECRET"
+          echo "::add-mask::$SOURCE_TOKEN_SECRET"
+          echo "::add-mask::$OWNER_ACCESS_CODE"
+
+          NODE_ENV=production PORT=3001 MOTAWERI_DATA_DIR="$DATA_DIR" \
+            SESSION_SECRET="$SESSION_SECRET" SOURCE_TOKEN_SECRET="$SOURCE_TOKEN_SECRET" \
+            OWNER_ACCESS_CODE="$OWNER_ACCESS_CODE" \
+            npx tsx server.ts > "$DATA_DIR/server.log" 2>&1 &
+          SRV_PID=$!
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3001/api/health > /dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:3001/api/health
+
+          APK_FILE="$(pwd)/android-app/app/build/outputs/apk/debug/app-debug.apk"
+          ACTUAL_SHA="$(sha256sum "$APK_FILE" | awk '{print $1}')"
+          if [ "$ACTUAL_SHA" != "$APK_SHA256" ]; then
+            echo "ERROR: APK SHA-256 mismatch before upload"
+            exit 1
+          fi
+          echo "Real Android APK built, apksigner-verified (signed=$APK_VERIFIED_SIGNED), SHA-256=$ACTUAL_SHA"

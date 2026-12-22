@@ -1710,7 +1710,28 @@ android {
       assert(!ciWf.includes('|| true'), 'CI workflow must not swallow command errors');
     });
 
-    console.log(`\nALL ${passed.length}/26 PHASE 3.1 FINAL CLOSURE & PHASE 2.1 VERIFICATION CHECKS PASSED.`);
+    // 27. Phase 3.2: Website builder devDeps fix & separate E2E workflow integrity
+    await check('27. Website builder installs devDependencies and E2E workflow isolates Website Docker and Android jobs', () => {
+      const webDockerfile = fs.readFileSync(path.resolve(process.cwd(), 'worker/Dockerfile.website'), 'utf8');
+      assert(
+        !/^\s*ENV\s+[^\n]*NODE_ENV\s*=\s*production/m.test(webDockerfile),
+        'worker/Dockerfile.website must not set NODE_ENV=production or Stage 1 skips Vite/TypeScript devDependencies'
+      );
+
+      const workerSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker/worker.ts'), 'utf8');
+      assert(workerSrc.includes('npm ci --include=dev --ignore-scripts'));
+      assert(workerSrc.includes('npm install --include=dev --ignore-scripts'));
+
+      const e2eWf = fs.readFileSync(path.resolve(process.cwd(), '.github/workflows/e2e-build-verification.yml'), 'utf8');
+      assert(e2eWf.includes('e2e-website-verification:'), 'Expected dedicated Website Docker E2E job');
+      assert(e2eWf.includes('e2e-android-verification:'), 'Expected separate Android E2E job');
+      assert(e2eWf.includes('motaweri-docker-policy'), 'Website E2E must run through Docker API policy proxy');
+      assert(e2eWf.includes('motaweri-deps-proxy'), 'Website E2E must run through Stage 1 egress proxy');
+      assert(e2eWf.includes('apksigner'), 'Android E2E must run real apksigner verify');
+      assert(!e2eWf.includes('continue-on-error: true'), 'E2E workflow must not suppress failures');
+    });
+
+    console.log(`\nALL ${passed.length}/27 PHASE 3.2 & PHASE 3.1 VERIFICATION CHECKS PASSED.`);
   } finally {
     server.close();
     testStore.stopSweeper();
