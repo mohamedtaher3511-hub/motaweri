@@ -532,7 +532,8 @@ echo "[stage1] npm dependencies prepared (devDependencies included, lifecycle sc
     throw new Error(`Website dependency preparation timed out after ${depsTimeoutSec}s. Captured npm output: ${diagnosticTail || 'none; npm process produced no output before timeout'}`);
   }
   if (depsResult.exitCode !== 0) {
-    throw new Error(`Website dependency installation failed (exit ${depsResult.exitCode}); aborting build honestly.`);
+    const diagnosticTail = depsResult.logs.slice(-80).join(' | ');
+    throw new Error(`Website dependency installation failed (exit ${depsResult.exitCode}); captured container diagnostics: ${diagnosticTail || 'docker logs returned no output; inspect container state and startup configuration'}. Aborting build honestly.`);
   }
 
   // Stage 2: Strictly offline lint, build, and archive (network=none ALWAYS)
