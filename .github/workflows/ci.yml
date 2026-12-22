@@ -1,0 +1,47 @@
+name: MOTAWERI CI Verification (Phase 3.1)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: TypeCheck, Lint, Tests & Compose Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: 1. Checkout repository
+        uses: actions/checkout@v4
+
+      - name: 2. Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: 3. Install dependencies cleanly (npm ci)
+        run: npm ci
+
+      - name: 4. TypeScript check & lint (npm run lint)
+        run: npm run lint
+
+      - name: 5. Production frontend build (npm run build)
+        run: npm run build
+
+      - name: 6. Validate shell helper syntax
+        run: bash -n scripts/self-hosted.sh
+
+      - name: 7. Run full verification suite (incl. Phase 3.1 & APK signing report)
+        run: npm run test:phase2
+
+      - name: 8. Validate docker-compose.yml configuration
+        run: |
+          export SESSION_SECRET="$(openssl rand -hex 32)"
+          export SOURCE_TOKEN_SECRET="$(openssl rand -hex 32)"
+          docker compose config --quiet

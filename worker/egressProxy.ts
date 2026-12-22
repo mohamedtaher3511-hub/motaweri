@@ -171,7 +171,16 @@ export async function resolveAndPinAllowedHost(
   const host = rawHost.trim().toLowerCase();
   let resolved: DnsLookupResult;
   try {
-    resolved = await dnsLookup(host);
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutHandle = setTimeout(() => reject(Object.assign(new Error('DNS timeout'), { code: 'ETIMEOUT' })), 5000);
+      timeoutHandle.unref?.();
+    });
+    try {
+      resolved = await Promise.race([dnsLookup(host), timeoutPromise]);
+    } finally {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+    }
   } catch (err: any) {
     return { ok: false, reason: `DNS resolution failed for ${host}: ${err?.code || 'ERROR'}` };
   }

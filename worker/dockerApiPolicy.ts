@@ -74,6 +74,9 @@ export function validateContainerCreatePayload(
   }
 
   const labels = (payload.Labels && typeof payload.Labels === 'object' ? payload.Labels : {}) as Record<string, string>;
+  if (String(labels['motaweri.managed'] || '') !== 'true') {
+    return { allowed: false, statusCode: 403, reason: 'Container must include label motaweri.managed=true' };
+  }
   const stage = String(labels['motaweri.stage'] || '');
   if (stage !== 'deps' && stage !== 'build') {
     return { allowed: false, statusCode: 403, reason: `Missing or invalid motaweri.stage label: "${stage}"` };
@@ -117,6 +120,9 @@ export function validateContainerCreatePayload(
   if (!secOpt.some((s) => s === 'no-new-privileges' || s === 'no-new-privileges:true')) {
     return { allowed: false, statusCode: 403, reason: 'SecurityOpt no-new-privileges is required' };
   }
+  if (secOpt.some((s) => s.includes('unconfined') || s.includes('label=disable'))) {
+    return { allowed: false, statusCode: 403, reason: 'Weakened SecurityOpt (unconfined/label=disable) is forbidden' };
+  }
 
   const netMode = String(hc.NetworkMode || '').trim();
   const safeDepsNet = sanitizeDepsNetworkMode(policy.allowedDepsNetwork);
@@ -127,6 +133,21 @@ export function validateContainerCreatePayload(
       statusCode: 403,
       reason: `NetworkMode "${netMode}" is forbidden for stage "${stage}"`,
     };
+  }
+
+  // Prevent attaching additional networks via NetworkingConfig.EndpointsConfig
+  const endpoints = payload?.NetworkingConfig?.EndpointsConfig;
+  if (endpoints && typeof endpoints === 'object') {
+    for (const netKey of Object.keys(endpoints)) {
+      const allowedEndpoint = stage === 'deps' && safeDepsNet !== 'none' && netKey === safeDepsNet;
+      if (!allowedEndpoint) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          reason: `NetworkingConfig endpoint "${netKey}" is forbidden for stage "${stage}"`,
+        };
+      }
+    }
   }
 
   for (const field of ['PidMode', 'IpcMode', 'UsernsMode', 'UTSMode', 'CgroupnsMode'] as const) {
@@ -145,6 +166,29 @@ export function validateContainerCreatePayload(
   if (Array.isArray(hc.VolumesFrom) && hc.VolumesFrom.length > 0) {
     return { allowed: false, statusCode: 403, reason: 'VolumesFrom is forbidden' };
   }
+  if (Array.isArray(hc.Links) && hc.Links.length > 0) {
+    return { allowed: false, statusCode: 403, reason: 'HostConfig.Links is forbidden' };
+  }
+  if (typeof hc.CgroupParent === 'string' && hc.CgroupParent.trim()) {
+    return { allowed: false, statusCode: 403, reason: 'HostConfig.CgroupParent override is forbidden' };
+  }
+  if (hc.Sysctls && typeof hc.Sysctls === 'object' && Object.keys(hc.Sysctls).length > 0) {
+    return { allowed: false, statusCode: 403, reason: 'HostConfig.Sysctls override is forbidden' };
+  }
+  if (Array.isArray(hc.ExtraHosts)) {
+    for (const eh of hc.ExtraHosts) {
+      if (typeof eh !== 'string' || !eh.endsWith(':127.0.0.1')) {
+        return { allowed: false, statusCode: 403, reason: `Unsafe ExtraHosts entry rejected: ${String(eh)}` };
+      }
+    }
+  }
+  if (hc.Tmpfs && typeof hc.Tmpfs === 'object') {
+    for (const tgt of Object.keys(hc.Tmpfs)) {
+      if (tgt !== '/tmp' && tgt !== '/home/builder') {
+        return { allowed: false, statusCode: 403, reason: `Tmpfs mount target not allowed: ${tgt}` };
+      }
+    }
+  }
 
   // Validate bind mounts stay strictly inside allowedWorkerDir
   if (Array.isArray(hc.Binds)) {
@@ -152,15 +196,24 @@ export function validateContainerCreatePayload(
       if (typeof bind !== 'string') {
         return { allowed: false, statusCode: 403, reason: 'Invalid bind mount entry' };
       }
-      const colonIdx = bind.indexOf(':');
-      const source = colonIdx === -1 ? '' : bind.slice(0, colonIdx);
+      const parts = bind.split(':');
+      const source = parts[0] || '';
       if (!isSafeHostMountPath(source, policy.allowedWorkerDir)) {
         return { allowed: false, statusCode: 403, reason: `Unsafe bind mount source rejected: ${source}` };
       }
-      // Stage 2 build containers must mount /deps-cache read-only
-      const rest = colonIdx === -1 ? '' : bind.slice(colonIdx + 1);
-      if (stage === 'build' && rest.startsWith('/deps-cache:') && !rest.endsWith(':ro')) {
+      // Stage 2 build containers must mount /deps-cache (and any subpath) strictly read-only
+      const rawTarget = parts[1] || '';
+      const target = rawTarget ? path.posix.normalize(rawTarget) : '';
+      const modeOpts = (parts[2] || '').split(',').filter(Boolean);
+      if (
+        stage === 'build' &&
+        (target === '/deps-cache' || target.startsWith('/deps-cache/')) &&
+        !modeOpts.includes('ro')
+      ) {
         return { allowed: false, statusCode: 403, reason: 'Build stage must mount /deps-cache read-only' };
+      }
+      if (stage === 'build' && (target === '/deps-cache' || target.startsWith('/deps-cache/')) && modeOpts.includes('rw')) {
+        return { allowed: false, statusCode: 403, reason: 'Build stage must not mount /deps-cache read-write' };
       }
     }
   }
@@ -171,7 +224,8 @@ export function validateContainerCreatePayload(
         if (!isSafeHostMountPath(String(m.Source || ''), policy.allowedWorkerDir)) {
           return { allowed: false, statusCode: 403, reason: `Unsafe mount source rejected: ${String(m.Source || '')}` };
         }
-        if (stage === 'build' && String(m.Target || '') === '/deps-cache' && m.ReadOnly !== true) {
+        const target = path.posix.normalize(String(m.Target || ''));
+        if (stage === 'build' && (target === '/deps-cache' || target.startsWith('/deps-cache/')) && m.ReadOnly !== true) {
           return { allowed: false, statusCode: 403, reason: 'Build stage must mount /deps-cache read-only' };
         }
       } else if (m.Type === 'tmpfs') {
@@ -234,7 +288,12 @@ export function validateDockerApiRequest(
   // Read-only image inspect ONLY for allowlisted builder images (POST/DELETE/PUT /images/* DENIED!)
   if (m === 'GET' && /^\/images\/([^/]+)\/json$/.test(p)) {
     const match = p.match(/^\/images\/([^/]+)\/json$/);
-    const requestedImg = match ? decodeURIComponent(match[1]) : '';
+    let requestedImg = '';
+    try {
+      requestedImg = match ? decodeURIComponent(match[1]) : '';
+    } catch {
+      return { allowed: false, statusCode: 400, reason: 'Malformed URL encoding in image inspect path' };
+    }
     if (!policy.allowedImages.includes(requestedImg)) {
       return { allowed: false, statusCode: 403, reason: `Image inspect denied outside allowlist: ${requestedImg}` };
     }

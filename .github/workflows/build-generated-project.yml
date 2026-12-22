@@ -27,6 +27,11 @@ on:
         options:
           - ANDROID
           - WEBSITE
+      require_apk_signature:
+        description: 'Fail the job immediately if apksigner verify does not pass'
+        required: false
+        default: true
+        type: boolean
 
 jobs:
   optional-worker-build:
@@ -154,7 +159,9 @@ jobs:
           JOB_ID: ${{ steps.claim.outputs.job_id }}
           LEASE_ID: ${{ steps.claim.outputs.lease_id }}
           BUILD_AAB: ${{ steps.claim.outputs.build_aab }}
+          REQUIRE_APK_SIGNATURE: ${{ inputs.require_apk_signature }}
         run: |
+          set -euo pipefail
           yes | sdkmanager --licenses > /dev/null 2>&1 || true
           sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
           BASE="${SERVER_URL%/}"
@@ -164,10 +171,21 @@ jobs:
           gradle --no-daemon testDebugUnitTest lintDebug assembleDebug
           APK="$OUT/${JOB_ID}-debug.apk"
           cp "app/build/outputs/apk/debug/app-debug.apk" "$APK"
+
           APK_SIGNED="false"
-          if "${ANDROID_HOME}/build-tools/35.0.0/apksigner" verify "$APK" >/dev/null 2>&1; then
+          APK_SIGN_DETAIL="apksigner verify failed (signed=false)"
+          if "${ANDROID_HOME}/build-tools/35.0.0/apksigner" verify --verbose "$APK" > "$OUT/apksigner.txt" 2>&1; then
             APK_SIGNED="true"
+            APK_SIGN_DETAIL="apksigner verify passed (signed=true)"
+          else
+            echo "WARNING: apksigner verification failed for $APK"
+            cat "$OUT/apksigner.txt" || true
+            if [ "${REQUIRE_APK_SIGNATURE,,}" != "false" ]; then
+              echo "ERROR: APK signature is required (require_apk_signature=true); aborting job."
+              exit 1
+            fi
           fi
+
           APK_SHA=$(sha256sum "$APK" | awk '{print $1}')
           curl -fsSL -X POST "${BASE}/api/worker/jobs/${JOB_ID}/artifacts" \
             -H "Authorization: Bearer ${WORKER_TOKEN}" \
@@ -178,18 +196,22 @@ jobs:
             -H "X-Artifact-Filename: ${JOB_ID}-debug.apk" \
             -H "X-Artifact-SHA256: ${APK_SHA}" \
             -H "X-Artifact-Signed: ${APK_SIGNED}" \
-            -H "X-Artifact-Signing-Details: GitHub Actions debug APK (apksigner=${APK_SIGNED})" \
+            -H "X-Artifact-Signing-Details: ${APK_SIGN_DETAIL}" \
             --data-binary "@${APK}" > /dev/null
 
+          AAB_INCLUDED="false"
+          AAB_SIGNED="false"
+          AAB_NOTE=""
           if [ "$BUILD_AAB" = "true" ]; then
             gradle --no-daemon bundleRelease
             AAB="$OUT/${JOB_ID}-release.aab"
             cp "app/build/outputs/bundle/release/app-release.aab" "$AAB"
+            AAB_INCLUDED="true"
             AAB_SIGNED="false"
-            AAB_NOTE="AAB built unsigned (owner release keystore required)."
-            if jarsigner -verify "$AAB" >/dev/null 2>&1; then
+            AAB_NOTE="AAB unsigned (signed=false); jarsigner verify failed (owner release keystore required)."
+            if jarsigner -verify "$AAB" > "$OUT/aabsigner.txt" 2>&1; then
               AAB_SIGNED="true"
-              AAB_NOTE="AAB signature verified via jarsigner."
+              AAB_NOTE="AAB signature verified via jarsigner (signed=true)."
             fi
             AAB_SHA=$(sha256sum "$AAB" | awk '{print $1}')
             curl -fsSL -X POST "${BASE}/api/worker/jobs/${JOB_ID}/artifacts" \
@@ -205,12 +227,68 @@ jobs:
               --data-binary "@${AAB}" > /dev/null
           fi
 
+          # Build completion report strictly from real apksigner / jarsigner outcomes (never hardcoded).
+          PAYLOAD=$(APK_SIGNED="$APK_SIGNED" APK_SIGN_DETAIL="$APK_SIGN_DETAIL" \
+            AAB_INCLUDED="$AAB_INCLUDED" AAB_SIGNED="$AAB_SIGNED" AAB_NOTE="$AAB_NOTE" \
+            LEASE_ID="$LEASE_ID" \
+            python3 - <<'PY'
+          import json, os
+
+          apk_signed = os.environ["APK_SIGNED"].lower() == "true"
+          apk_detail = os.environ["APK_SIGN_DETAIL"]
+          aab_included = os.environ["AAB_INCLUDED"].lower() == "true"
+          aab_signed = os.environ["AAB_SIGNED"].lower() == "true"
+          aab_note = os.environ["AAB_NOTE"]
+
+          checks = [
+              {
+                  "name": "Optional GitHub Actions Android Build",
+                  "category": "build",
+                  "passed": True,
+                  "detail": "Gradle assembleDebug completed and produced APK artifact",
+              },
+              {
+                  "name": "APK Signature Verification (apksigner)",
+                  "category": "signing",
+                  "passed": apk_signed,
+                  "detail": apk_detail,
+              },
+          ]
+          if aab_included:
+              checks.append({
+                  "name": "AAB Signature Verification (jarsigner)",
+                  "category": "signing",
+                  "passed": aab_signed,
+                  "detail": aab_note,
+              })
+
+          passed_count = sum(1 for c in checks if c["passed"])
+          failed_count = len(checks) - passed_count
+          signing_summary = f"APK: {apk_detail}" + (f" | AAB: {aab_note}" if aab_included else "")
+
+          print(json.dumps({
+              "leaseId": os.environ["LEASE_ID"],
+              "testReport": {
+                  "buildExecuted": True,
+                  "passed": failed_count == 0,
+                  "totalTests": len(checks),
+                  "passedTests": passed_count,
+                  "failedTests": failed_count,
+                  "apkSigned": apk_signed,
+                  "aabSigned": aab_signed if aab_included else None,
+                  "signingDetails": signing_summary,
+                  "checks": checks,
+              },
+          }))
+          PY
+          )
+
           curl -fsSL -X POST "${BASE}/api/worker/jobs/${JOB_ID}/complete" \
             -H "Authorization: Bearer ${WORKER_TOKEN}" \
             -H "Content-Type: application/json" \
             -H "X-Lease-Id: ${LEASE_ID}" \
             -H "X-Callback-Id: gha-done-${GITHUB_RUN_ID}" \
-            -d "{\"leaseId\":\"${LEASE_ID}\",\"testReport\":{\"buildExecuted\":true,\"passed\":true,\"totalTests\":1,\"passedTests\":1,\"failedTests\":0,\"checks\":[{\"name\":\"Optional GitHub Actions Android Build\",\"category\":\"build\",\"passed\":true,\"detail\":\"Built APK and verified with apksigner\"}]}}" > /dev/null
+            -d "$PAYLOAD" > /dev/null
 
       - name: 5a. Setup Node.js 22 (Website)
         if: steps.claim.outputs.claimed == 'true' && inputs.platform == 'WEBSITE'

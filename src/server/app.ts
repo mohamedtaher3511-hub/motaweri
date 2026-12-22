@@ -1315,6 +1315,8 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
     'motaweri-phase2-export.zip': 'application/zip',
     'motaweri-phase2-from-baseline.diff': 'text/plain; charset=utf-8',
     'motaweri-phase2-manifest.md': 'text/markdown; charset=utf-8',
+    'motaweri-phase3.1-final-export.zip': 'application/zip',
+    'motaweri-phase3.1-final-manifest.md': 'text/markdown; charset=utf-8',
   };
 
   app.get('/api/owner/exports/:filename', (req, res) => {

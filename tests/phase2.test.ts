@@ -1554,6 +1554,10 @@ android {
         }
         assert.strictEqual(upstreamHits.length, 0, `Denied endpoints must never hit upstream: ${upstreamHits.join(', ')}`);
 
+        // Malformed URL encoding must return 400 (never throw/crash proxy)
+        const malformedRes = await fetch(`${policyUrl}/v1.45/images/%E0%A4%A/json`);
+        assert.strictEqual(malformedRes.status, 400, `Expected 400 for malformed URI encoding, got ${malformedRes.status}`);
+
         // Blocked POST /containers/create payloads
         const badMutations: Array<(b: ReturnType<typeof safePayload>) => void> = [
           (b) => { b.HostConfig.Privileged = true; },
@@ -1563,12 +1567,18 @@ android {
           (b) => { b.HostConfig.CapDrop = []; },
           (b) => { (b.HostConfig as any).CapAdd = ['SYS_ADMIN']; },
           (b) => { b.HostConfig.SecurityOpt = []; },
+          (b) => { b.HostConfig.SecurityOpt = ['no-new-privileges', 'seccomp=unconfined']; },
           (b) => { b.HostConfig.NetworkMode = 'host'; },
           (b) => { b.HostConfig.NetworkMode = 'bridge'; },
           (b) => { b.HostConfig.NetworkMode = 'motaweri-deps'; }, // forbidden when stage=build
+          (b) => { (b as any).NetworkingConfig = { EndpointsConfig: { bridge: {} } }; },
+          (b) => { b.Labels['motaweri.managed'] = 'false'; },
           (b) => { b.HostConfig.Binds = ['/var/run/docker.sock:/var/run/docker.sock:ro']; },
           (b) => { b.HostConfig.Binds = ['/etc:/etc:ro']; },
           (b) => { b.HostConfig.Binds = [`${path.join(tempWorkDir, 'deps-cache')}:/deps-cache:rw`]; }, // must be :ro in build
+          (b) => { b.HostConfig.Binds = [`${path.join(tempWorkDir, 'deps-cache')}:/deps-cache/gradle:rw`]; },
+          (b) => { (b.HostConfig as any).ExtraHosts = ['registry.npmjs.org:10.0.0.1']; },
+          (b) => { (b.HostConfig as any).Links = ['motaweri-server']; },
           (b) => { b.Env.push('DOCKER_HOST=tcp://docker-socket-proxy:2375'); },
           (b) => { b.Env.push('SESSION_SECRET=leaked'); },
           (b) => { (b.HostConfig as any).PidMode = 'host'; },
@@ -1617,7 +1627,90 @@ android {
       }
     });
 
-    console.log(`\nALL ${passed.length}/25 PHASE 3.1 FINAL SECURITY & PHASE 2.1 VERIFICATION CHECKS PASSED.`);
+    // 26. Phase 3.1 Final Closure: APK signing report truthfulness & standalone GitHub CI workflow
+    await check('26. APK signing workflow ties report strictly to apksigner verify and CI workflow runs full checks without swallowing errors', () => {
+      const buildWf = fs.readFileSync(
+        path.resolve(process.cwd(), '.github/workflows/build-generated-project.yml'),
+        'utf8'
+      );
+      assert(
+        !buildWf.includes('Built APK and verified with apksigner'),
+        'Hardcoded APK signing success string must be removed'
+      );
+      assert(buildWf.includes('require_apk_signature:'), 'Expected require_apk_signature workflow input');
+      assert(buildWf.includes('default: true'), 'Expected require_apk_signature to default to true');
+      assert(buildWf.includes('apksigner" verify --verbose "$APK"'), 'Expected real apksigner verify --verbose invocation');
+      assert(buildWf.includes('REQUIRE_APK_SIGNATURE'), 'Expected signature requirement gate');
+      assert(buildWf.includes('signed=false'), 'Expected explicit signed=false reporting when verification fails');
+
+      // Execute the exact embedded Python report-builder script extracted from build-generated-project.yml
+      const pyMatch = buildWf.match(/python3 - <<'PY'\n([\s\S]*?)\n\s+PY\n\s+\)/);
+      assert(pyMatch && pyMatch[1], 'Expected dynamic Python completion payload builder in build-generated-project.yml');
+      const pyCode = pyMatch[1].replace(/^ {10}/gm, '');
+
+      const runPy = (extraEnv: Record<string, string>) => {
+        const res = spawnSync('python3', ['-c', pyCode], {
+          env: { ...process.env, LEASE_ID: 'lease_ci_test', ...extraEnv },
+          encoding: 'utf8',
+        });
+        assert.strictEqual(res.status, 0, `Python payload builder failed: ${res.stderr}`);
+        return JSON.parse(res.stdout);
+      };
+
+      // Case A: APK signed -> passed true, apkSigned true
+      const signedReport = runPy({
+        APK_SIGNED: 'true',
+        APK_SIGN_DETAIL: 'apksigner verify passed (signed=true)',
+        AAB_INCLUDED: 'false',
+        AAB_SIGNED: 'false',
+        AAB_NOTE: '',
+      }).testReport;
+      assert.strictEqual(signedReport.apkSigned, true);
+      assert.strictEqual(signedReport.passed, true);
+      assert.strictEqual(signedReport.failedTests, 0);
+
+      // Case B: APK unsigned (allowed only when require_apk_signature=false) -> NEVER reports signing passed!
+      const unsignedReport = runPy({
+        APK_SIGNED: 'false',
+        APK_SIGN_DETAIL: 'apksigner verify failed (signed=false)',
+        AAB_INCLUDED: 'false',
+        AAB_SIGNED: 'false',
+        AAB_NOTE: '',
+      }).testReport;
+      assert.strictEqual(unsignedReport.apkSigned, false);
+      assert.strictEqual(unsignedReport.passed, false);
+      assert.strictEqual(unsignedReport.failedTests, 1);
+      const apkCheck = unsignedReport.checks.find((c: any) => c.name.includes('APK Signature'));
+      assert.strictEqual(apkCheck.passed, false);
+      assert(apkCheck.detail.includes('signed=false'));
+
+      // Case C: APK signed + AAB unsigned -> AAB signing check accurately marked false
+      const aabUnsignedReport = runPy({
+        APK_SIGNED: 'true',
+        APK_SIGN_DETAIL: 'apksigner verify passed (signed=true)',
+        AAB_INCLUDED: 'true',
+        AAB_SIGNED: 'false',
+        AAB_NOTE: 'AAB unsigned (signed=false); jarsigner verify failed (owner release keystore required).',
+      }).testReport;
+      assert.strictEqual(aabUnsignedReport.apkSigned, true);
+      assert.strictEqual(aabUnsignedReport.aabSigned, false);
+      assert.strictEqual(aabUnsignedReport.passed, false);
+      assert.strictEqual(aabUnsignedReport.failedTests, 1);
+
+      // Verify standalone GitHub CI workflow & npm ci lockfile readiness
+      assert(fs.existsSync(path.resolve(process.cwd(), 'package-lock.json')), 'Expected package-lock.json for npm ci');
+      const ciWf = fs.readFileSync(path.resolve(process.cwd(), '.github/workflows/ci.yml'), 'utf8');
+      assert(ciWf.includes("node-version: '22'"));
+      assert(ciWf.includes('npm ci'));
+      assert(ciWf.includes('npm run lint'));
+      assert(ciWf.includes('npm run build'));
+      assert(ciWf.includes('npm run test:phase2'));
+      assert(ciWf.includes('docker compose config --quiet'));
+      assert(!ciWf.includes('continue-on-error: true'), 'CI workflow must not suppress failures');
+      assert(!ciWf.includes('|| true'), 'CI workflow must not swallow command errors');
+    });
+
+    console.log(`\nALL ${passed.length}/26 PHASE 3.1 FINAL CLOSURE & PHASE 2.1 VERIFICATION CHECKS PASSED.`);
   } finally {
     server.close();
     testStore.stopSweeper();
