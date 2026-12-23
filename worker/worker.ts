@@ -110,8 +110,8 @@ async function processJob(
     path.join(depsCacheDir, 'npm'),
     path.join(depsCacheDir, 'gradle'),
   ]) {
-    fs.mkdirSync(cachePath, { recursive: true, mode: 0o777 });
-    fs.chmodSync(cachePath, 0o777);
+    fs.mkdirSync(cachePath, { recursive: true, mode: 0o770 });
+    fs.chmodSync(cachePath, 0o770);
   }
   fs.mkdirSync(outDir, { recursive: true });
 
@@ -522,7 +522,8 @@ echo "[stage1] npm dependencies prepared (devDependencies included, lifecycle sc
     phase: 'deps',
     workspaceDir,
     outDir,
-    depsCacheDir,
+    // npm's cache stays in the builder's writable /home/builder tmpfs; node_modules
+    // persists in the workspace bind mount for the strictly offline build stage.
     command: ['bash', '-lc', depsScript],
     networkMode: config.dockerDepsNetwork,
     depsAllowedHosts: config.dockerDepsAllowedHosts,
@@ -577,7 +578,8 @@ tar -czf /out/website-dist.tar.gz -C dist .
     phase: 'build',
     workspaceDir,
     outDir,
-    depsCacheDir,
+    // npm's cache stays in the builder's writable /home/builder tmpfs; node_modules
+    // persists in the workspace bind mount for the strictly offline build stage.
     command: ['bash', '-lc', buildScript],
     networkMode: 'none',
     cpus: config.dockerCpus,
