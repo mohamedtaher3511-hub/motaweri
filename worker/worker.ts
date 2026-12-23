@@ -100,8 +100,17 @@ async function processJob(
   const allLogs: string[] = [];
 
   fs.mkdirSync(workspaceDir, { recursive: true });
-  fs.mkdirSync(path.join(depsCacheDir, 'npm'), { recursive: true });
-  fs.mkdirSync(path.join(depsCacheDir, 'gradle'), { recursive: true });
+  // Build containers run as UID/GID 1000:1000. Keep the per-job cache bind mount
+  // writable by that exact unprivileged identity; Docker bind mounts preserve host
+  // permissions and do not inherit the image's /deps-cache ownership.
+  for (const cachePath of [
+    depsCacheDir,
+    path.join(depsCacheDir, 'npm'),
+    path.join(depsCacheDir, 'gradle'),
+  ]) {
+    fs.mkdirSync(cachePath, { recursive: true, mode: 0o770 });
+    fs.chmodSync(cachePath, 0o770);
+  }
   fs.mkdirSync(outDir, { recursive: true });
 
   const timing = reconcileConfigWithLimits(config, job.limits);
