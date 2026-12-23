@@ -26,6 +26,28 @@ function cleanupDir(dirPath: string) {
 }
 
 /**
+ * Source archives may preserve read-only file modes. The isolated builder runs as
+ * UID 1000 and npm must be able to update package-lock.json and create node_modules.
+ * Normalize only owner permissions inside this job-scoped workspace; reject links.
+ */
+function ensureWorkspaceOwnerWritable(targetPath: string) {
+  const stat = fs.lstatSync(targetPath);
+  if (stat.isSymbolicLink()) {
+    throw new Error(`Unexpected symbolic link in extracted workspace: ${targetPath}`);
+  }
+  if (stat.isDirectory()) {
+    fs.chmodSync(targetPath, (stat.mode & 0o777) | 0o700);
+    for (const entry of fs.readdirSync(targetPath)) {
+      ensureWorkspaceOwnerWritable(path.join(targetPath, entry));
+    }
+    return;
+  }
+  if (stat.isFile()) {
+    fs.chmodSync(targetPath, (stat.mode & 0o777) | 0o600);
+  }
+}
+
+/**
  * Periodically renews the active job lease while long dependency-prep / Docker builds run.
  * If the server reports the lease was lost/revoked (409/403/404), it aborts the active build.
  */
@@ -162,7 +184,8 @@ async function processJob(
     if (!extract.ok) {
       throw new Error(`Unsafe or corrupt source archive rejected: ${extract.error}`);
     }
-    allLogs.push('[worker] Source archive extracted safely inside isolated job directory.');
+    ensureWorkspaceOwnerWritable(workspaceDir);
+    allLogs.push('[worker] Source archive extracted safely; owner write permissions normalized for the isolated builder.');
 
     if (job.platform === 'ANDROID') {
       await runAndroidBuild(
