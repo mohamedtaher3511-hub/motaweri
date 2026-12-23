@@ -100,16 +100,18 @@ async function processJob(
   const allLogs: string[] = [];
 
   fs.mkdirSync(workspaceDir, { recursive: true });
-  // Build containers run as UID/GID 1000:1000. Keep the per-job cache bind mount
-  // writable by that exact unprivileged identity; Docker bind mounts preserve host
-  // permissions and do not inherit the image's /deps-cache ownership.
+  // Docker daemon user-namespace mappings can differ from the worker container's
+  // UID/GID even when both request 1000:1000. These per-job cache directories contain
+  // only downloaded dependencies (no credentials); Stage 2 mounts them read-only.
+  // Use writable cache directories so the isolated Stage 1 builder can populate them
+  // across supported Docker UID mappings.
   for (const cachePath of [
     depsCacheDir,
     path.join(depsCacheDir, 'npm'),
     path.join(depsCacheDir, 'gradle'),
   ]) {
-    fs.mkdirSync(cachePath, { recursive: true, mode: 0o770 });
-    fs.chmodSync(cachePath, 0o770);
+    fs.mkdirSync(cachePath, { recursive: true, mode: 0o777 });
+    fs.chmodSync(cachePath, 0o777);
   }
   fs.mkdirSync(outDir, { recursive: true });
 
