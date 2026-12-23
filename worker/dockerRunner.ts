@@ -253,7 +253,7 @@ export function buildDockerRunArgs(spec: DockerRunSpec): string[] {
     '--tmpfs',
     '/tmp:rw,nosuid,noexec,size=1g',
     '--tmpfs',
-    '/home/builder:rw,nosuid,size=1g',
+    '/home/builder:rw,nosuid,size=1g,uid=1000,gid=1000,mode=0700',
     '--network',
     safeNetwork,
     '--cpus',
