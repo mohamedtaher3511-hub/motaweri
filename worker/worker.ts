@@ -38,8 +38,10 @@ function ensureWorkspaceOwnerWritable(targetPath: string) {
   // Keep the extracted tree private to the worker/builder group while making it
   // writable by the sibling builder container's explicit 1000:1000 identity.
   // Do not grant permissions to "other" users on the shared host.
-  const uid = typeof process.getuid === 'function' ? process.getuid() : 1000;
-  const gid = typeof process.getgid === 'function' ? process.getgid() : 1000;
+  // The isolated website builder runs as the fixed, unprivileged 1000:1000 identity.
+  // Do not inherit the worker host/container UID: in CI it can differ from the builder.
+  const uid = 1000;
+  const gid = 1000;
   fs.chownSync(targetPath, uid, gid);
   if (stat.isDirectory()) {
     fs.chmodSync(targetPath, (stat.mode & 0o777) | 0o770);
