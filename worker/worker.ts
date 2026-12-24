@@ -35,15 +35,21 @@ function ensureWorkspaceOwnerWritable(targetPath: string) {
   if (stat.isSymbolicLink()) {
     throw new Error(`Unexpected symbolic link in extracted workspace: ${targetPath}`);
   }
+  // Keep the extracted tree private to the worker/builder group while making it
+  // writable by the sibling builder container's explicit 1000:1000 identity.
+  // Do not grant permissions to "other" users on the shared host.
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 1000;
+  const gid = typeof process.getgid === 'function' ? process.getgid() : 1000;
+  fs.chownSync(targetPath, uid, gid);
   if (stat.isDirectory()) {
-    fs.chmodSync(targetPath, (stat.mode & 0o777) | 0o700);
+    fs.chmodSync(targetPath, (stat.mode & 0o777) | 0o770);
     for (const entry of fs.readdirSync(targetPath)) {
       ensureWorkspaceOwnerWritable(path.join(targetPath, entry));
     }
     return;
   }
   if (stat.isFile()) {
-    fs.chmodSync(targetPath, (stat.mode & 0o777) | 0o600);
+    fs.chmodSync(targetPath, (stat.mode & 0o777) | 0o660);
   }
 }
 
