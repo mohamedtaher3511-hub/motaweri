@@ -125,7 +125,7 @@ services:
       MOTAWERI_DOCKER_POLICY_PORT: "2375"
       MOTAWERI_DOCKER_UPSTREAM_URL: http://docker-socket-proxy:2375
       MOTAWERI_ALLOWED_BUILDER_IMAGES: ${MOTAWERI_ALLOWED_BUILDER_IMAGES:-motaweri-builder-website:latest,motaweri-builder-android:latest}
-      MOTAWERI_WORKER_DIR: /var/lib/motaweri-worker
+      MOTAWERI_WORKER_DIR: ${MOTAWERI_WORKER_DIR:-/var/lib/motaweri-worker}
       MOTAWERI_DOCKER_DEPS_NETWORK: ${MOTAWERI_DOCKER_DEPS_NETWORK:-motaweri-deps}
     networks:
       - docker_raw_proxy_net
@@ -187,7 +187,7 @@ services:
       MOTAWERI_WORKER_TOKEN: ${MOTAWERI_WORKER_TOKEN:-${MOTAWERI_BUILD_WORKER_TOKEN:-}}
       MOTAWERI_WORKER_POLL_MS: ${MOTAWERI_WORKER_POLL_MS:-5000}
       MOTAWERI_WORKER_HEARTBEAT_MS: ${MOTAWERI_WORKER_HEARTBEAT_MS:-25000}
-      MOTAWERI_WORKER_DIR: /var/lib/motaweri-worker
+      MOTAWERI_WORKER_DIR: ${MOTAWERI_WORKER_DIR:-/var/lib/motaweri-worker}
       MOTAWERI_DOCKER_ANDROID_IMAGE: ${MOTAWERI_DOCKER_ANDROID_IMAGE:-motaweri-builder-android:latest}
       MOTAWERI_DOCKER_WEBSITE_IMAGE: ${MOTAWERI_DOCKER_WEBSITE_IMAGE:-motaweri-builder-website:latest}
       MOTAWERI_DOCKER_DEPS_NETWORK: ${MOTAWERI_DOCKER_DEPS_NETWORK:-motaweri-deps}
@@ -201,7 +201,7 @@ services:
       MOTAWERI_MAX_ARTIFACT_MB: ${MOTAWERI_MAX_ARTIFACT_MB:-100}
     volumes:
       # Same host path mount is required so sibling Docker containers resolve bind mounts correctly
-      - ${MOTAWERI_WORKER_DIR:-/var/lib/motaweri-worker}:/var/lib/motaweri-worker
+      - ${MOTAWERI_WORKER_DIR:-/var/lib/motaweri-worker}:${MOTAWERI_WORKER_DIR:-/var/lib/motaweri-worker}
     networks:
       - motaweri_backend
       - docker_proxy_net
