@@ -1,3 +1,4 @@
+# Path mapping fix validation: worker and Docker daemon now share the same absolute workspace path.
 name: MOTAWERI Phase 3.2 E2E Build Verification
 
 on:
