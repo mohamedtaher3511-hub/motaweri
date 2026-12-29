@@ -231,7 +231,7 @@ check("approved PRD source generation is queued and executed by the ephemeral BA
   && generationWorker.includes("motaweri_complete_generation")
   && generationWorker.includes("motaweri_enqueue_build_from_generation"));
 check("frontend exposes source generation only after PRD approval",
-  supabaseUi.includes("/source/build")
+  supabaseUi.includes("`/functions/v1/enqueue-generation`")
   && supabaseUi.includes("توليد ملفات المشروع وبدء البناء")
   && supabaseUi.includes("projectSpec?.status !== 'APPROVED'"));
 
