@@ -392,3 +392,16 @@ export async function createSupabaseArtifactSignedUrl(storagePath: string): Prom
   if (result.signedURL.startsWith("/storage/v1/")) return `${url}${result.signedURL}`;
   return `${url}/storage/v1${result.signedURL.startsWith("/") ? "" : "/"}${result.signedURL}`;
 }
+
+
+export async function setSupabaseJobQueueState(
+  token: string,
+  jobId: string,
+  action: "pause" | "resume",
+): Promise<string> {
+  const { url, anonKey } = getConfig();
+  return requestJson(
+    url, anonKey, token, "/rest/v1/rpc/motaweri_set_job_queue_state",
+    { method: "POST", body: JSON.stringify({ p_job_id: jobId, p_action: action }) },
+  );
+}
