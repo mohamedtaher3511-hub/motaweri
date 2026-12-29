@@ -348,6 +348,10 @@ check("BANJAR generation workflow requires server-only Gemini and Supabase secre
   generationWorkflow.includes("secrets.GEMINI_API_KEY")
   && generationWorkflow.includes("secrets.SUPABASE_SERVICE_ROLE_KEY")
   && generationWorkflow.includes("npx tsx worker/generationRunner.ts"));
+check("Supabase deployment publishes the generation Edge Function and validates Gemini configuration",
+  read(".github/workflows/deploy-supabase.yml").includes("supabase functions deploy enqueue-generation")
+  && read(".github/workflows/deploy-supabase.yml").includes("GEMINI_API_KEY"));
+
 check("Supabase API proxies generation to the durable Edge Function instead of running AI inline",
   serverApp.includes("/functions/v1/enqueue-generation")
   && !serverApp.slice(serverApp.indexOf("/api/v2/projects/:projectId/source/build"), serverApp.indexOf("/api/v2/projects/:projectId/builds")).includes("BanjarAgent.generateFiles"));
