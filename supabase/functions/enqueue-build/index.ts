@@ -45,7 +45,7 @@ Deno.serve(async (req: Request) => {
   }
   const expectedPrefix = `${authData.user.id}/${projectId}/`;
   const archiveName = sourceArchivePath.startsWith(expectedPrefix) ? sourceArchivePath.slice(expectedPrefix.length) : "";
-  if (!/^[A-Za-z0-9._-]+\\.tar\\.gz$/.test(archiveName)) {
+  if (!/^[A-Za-z0-9._-]+\.tar\.gz$/.test(archiveName)) {
     return json(400, { error: "Source archive path must be inside the caller's private project folder" });
   }
   if (!/^[a-f0-9]{64}$/.test(sourceSha256)) return json(400, { error: "A valid SHA-256 is required" });
