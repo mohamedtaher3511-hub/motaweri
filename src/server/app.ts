@@ -46,6 +46,7 @@ import {
   listSupabaseMessages,
   listSupabaseProjectJobs,
   listSupabaseProjectArtifacts,
+  setSupabaseJobQueueState,
   listSupabaseProjects,
   SupabaseGatewayError,
   SupabaseIdentity,
@@ -1745,6 +1746,26 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
         sourceSha256,
       });
       return res.status(202).json(result);
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.post('/api/v2/projects/:projectId/jobs/:jobId/:action', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    const action = req.params.action;
+    if (action !== 'pause' && action !== 'resume') {
+      return res.status(400).json({ error: 'Unsupported queue action' });
+    }
+    try {
+      await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      if (!projects.some((project) => project.id === req.params.projectId)) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      const status = await setSupabaseJobQueueState(token, req.params.jobId, action);
+      return res.json({ jobId: req.params.jobId, status });
     } catch (err) {
       return sendSupabaseError(res, err);
     }
