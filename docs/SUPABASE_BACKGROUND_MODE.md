@@ -2,7 +2,7 @@
 
 ## Status
 
-This branch adds the first database foundation only. It does **not** yet switch the running application to Supabase, dispatch GitHub Actions, or make BANJAR production-ready. The existing Express/file-backed server remains the active implementation until the adapter and worker integration are completed and tested.
+This branch now contains the database foundation, a trusted project-creation RPC, and authenticated `create-project` / `enqueue-build` Edge Functions. It does **not** yet switch the running application to Supabase, dispatch GitHub Actions, or make BANJAR production-ready. The existing Express/file-backed server and its custom session identities remain active until the identity migration, repository adapter, and worker integration are completed and tested.
 
 ## Target flow
 
@@ -25,15 +25,16 @@ supabase db push
 
 The initial migration creates tenant-scoped tables: `motaweri_profiles`, `motaweri_projects`, `motaweri_jobs`, `motaweri_messages`, and `motaweri_artifacts`.
 
-It enables row-level security, defaults new signups to `REGULAR_CLIENT`, protects role/trial and project ownership/billing fields from client edits, and adds an atomic worker-claim RPC. Worker-only operations must use the Supabase service role from trusted server/Edge Function/GitHub Actions environments.
+It enables row-level security, defaults new signups to `REGULAR_CLIENT`, protects role/trial and project ownership/billing fields from client edits, and adds an atomic worker-claim RPC. Migration `20261229000400_secure_project_creation.sql` adds `motaweri_create_project`, which derives the role and VIP quote from the authenticated profile and atomically enforces one free Android project and one free website per regular client. The `create-project` Edge Function validates the Supabase JWT and calls this RPC without exposing the service-role key. Set `MOTAWERI_ALLOWED_ORIGIN` to the exact deployed frontend origin for browser CORS.
 
 ## Required integration work before launch
 
+- Migrate identity first: the current Express app uses custom `UserAccount` IDs and `SESSION_SECRET` tokens, while Supabase tables require `auth.users` UUIDs and Supabase JWTs. Define and test an explicit account-link/migration path before routing existing users to Supabase; do not silently create duplicate accounts or reset owner/VIP roles.
 - Replace the Express JSON-file store with a typed Supabase repository adapter while preserving the existing API contracts.
 - Move source archives and build outputs to a private Storage bucket; issue short-lived signed download links only after ownership checks.
-- Add authenticated Edge Functions for job enqueue, pause/resume, progress, artifact registration, and owner-only role/quote management.
+- Add authenticated Edge Functions for pause/resume, progress, artifact registration, and owner-only role/quote management. `create-project` and `enqueue-build` are only the first endpoints; they are not yet wired into the React app.
 - Add a GitHub Actions `workflow_dispatch` worker that claims jobs, validates lease tokens, builds Android/web artifacts in the existing isolated Docker builders, and writes progress/results.
-- Add integration tests for RLS (client A cannot read client B), owner/VIP permissions, lease expiry/retry, artifact hashes, and disconnect/reconnect behavior.
+- Add integration tests against a real Supabase project for RLS (client A cannot read client B), owner/VIP permissions, one-time trial enforcement under concurrent requests, lease expiry/retry, artifact hashes, and disconnect/reconnect behavior. The current `test:supabase` suite is static source validation, not a live database test.
 - Keep Gemini and GitHub credentials server-side. Never put Supabase service-role keys, Gemini keys, or GitHub tokens in the browser bundle or APK.
 
 ## Free-tier and runtime limits
