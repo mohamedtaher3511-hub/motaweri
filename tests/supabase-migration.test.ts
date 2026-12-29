@@ -180,6 +180,10 @@ check("workspace Edge Function config is public at gateway but enforces user JWT
   && read("supabase/config.toml").includes("verify_jwt = false")
   && workspaceRead.includes('authorization.startsWith("Bearer ")')
   && workspaceRead.includes("auth.getUser()"));
+check("frontend creates projects and queues BANJAR generation through Supabase Edge Functions",
+  supabaseUi.includes("'/functions/v1/create-project'")
+  && supabaseUi.includes("`/functions/v1/enqueue-generation`")
+  && supabaseUi.includes("JSON.stringify({ projectId: selected.id })"));
 check("enqueue dispatches a GitHub worker and retries transient API failures without losing the durable job",
   enqueue.includes("MOTAWERI_GITHUB_TOKEN")
   && enqueue.includes("MOTAWERI_GITHUB_REPOSITORY")
