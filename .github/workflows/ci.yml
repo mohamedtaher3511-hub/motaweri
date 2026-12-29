@@ -35,7 +35,7 @@ jobs:
         uses: denoland/setup-deno@v2
 
       - name: 4b. Type-check Supabase Edge Functions with Deno
-        run: deno check supabase/functions/enqueue-build/index.ts supabase/functions/enqueue-generation/index.ts supabase/functions/create-project/index.ts supabase/functions/workspace-read/index.ts
+        run: deno check supabase/functions/enqueue-build/index.ts supabase/functions/enqueue-generation/index.ts supabase/functions/create-project/index.ts supabase/functions/workspace-read/index.ts supabase/functions/workspace-action/index.ts
 
       - name: 5. Production frontend build (npm run build)
         run: npm run build
