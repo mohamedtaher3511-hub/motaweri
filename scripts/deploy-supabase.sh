@@ -42,6 +42,7 @@ supabase functions deploy create-project
 supabase functions deploy enqueue-build
 supabase functions deploy enqueue-generation
 supabase functions deploy workspace-read
+supabase functions deploy workspace-action
 
 echo "Configuring Supabase Edge Function secrets..."
 supabase secrets set \
