@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Deploy MOTAWERI's committed database migrations and Edge Functions.
+# Secrets are read from this local shell and never printed or committed.
+
+required=(SUPABASE_ACCESS_TOKEN SUPABASE_PROJECT_REF SUPABASE_URL SUPABASE_ANON_KEY SUPABASE_SERVICE_ROLE_KEY MOTAWERI_GITHUB_TOKEN MOTAWERI_ALLOWED_ORIGIN)
+missing=()
+for name in "${required[@]}"; do
+  if [[ -z "${!name:-}" ]]; then missing+=("$name"); fi
+done
+if (("${#missing[@]}" > 0)); then
+  printf 'Missing required environment variables: %s\n' "${missing[*]}" >&2
+  exit 2
+fi
+
+for cmd in supabase gh; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    printf 'Required CLI not found: %s\n' "$cmd" >&2
+    exit 2
+  fi
+done
+
+repo="${GITHUB_REPOSITORY:-mohamedtaher3511-hub/motaweri}"
+expected_url="https://${SUPABASE_PROJECT_REF}.supabase.co"
+if [[ "$SUPABASE_URL" != "$expected_url" ]]; then
+  echo "SUPABASE_URL does not match SUPABASE_PROJECT_REF; refusing to deploy." >&2
+  exit 2
+fi
+
+echo "Checking GitHub CLI authentication..."
+gh auth status >/dev/null
+
+echo "Linking Supabase project..."
+supabase link --project-ref "$SUPABASE_PROJECT_REF"
+
+echo "Applying committed database migrations..."
+supabase db push --linked
+
+echo "Deploying authenticated Edge Functions..."
+supabase functions deploy create-project
+supabase functions deploy enqueue-build
+
+echo "Configuring Supabase Edge Function secrets..."
+supabase secrets set \
+  "MOTAWERI_GITHUB_TOKEN=$MOTAWERI_GITHUB_TOKEN" \
+  "MOTAWERI_GITHUB_REPOSITORY=$repo" \
+  "MOTAWERI_ALLOWED_ORIGIN=$MOTAWERI_ALLOWED_ORIGIN"
+
+echo "Configuring GitHub Actions worker secrets..."
+printf '%s' "$SUPABASE_URL" | gh secret set SUPABASE_URL --repo "$repo"
+printf '%s' "$SUPABASE_ANON_KEY" | gh secret set SUPABASE_ANON_KEY --repo "$repo"
+printf '%s' "$SUPABASE_SERVICE_ROLE_KEY" | gh secret set SUPABASE_SERVICE_ROLE_KEY --repo "$repo"
+
+echo "Deployment setup completed. No secret values were printed."
+echo "Next: run the MOTAWERI Supabase Build Worker workflow manually once to verify worker startup."
