@@ -17,6 +17,7 @@ const createProject = read("supabase/functions/create-project/index.ts");
 const gateway = read("src/server/supabaseGateway.ts");
 const supabaseWorker = read("worker/supabaseClient.ts");
 const workerMain = read("worker/worker.ts");
+const workerWorkflow = read(".github/workflows/supabase-build-worker.yml");
 const api = read("src/server/app.ts");
 
 function check(name: string, condition: unknown) {
@@ -142,7 +143,18 @@ check("enqueue validates bearer identity, ownership, digest, and scoped storage 
   && enqueue.includes("project.owner_id !== authData.user.id")
   && enqueue.includes("^[a-f0-9]{64}$")
   && enqueue.includes("expectedPrefix"));
-check("enqueue does not claim execution before worker deployment",
-  enqueue.includes("Background execution is not enabled until the worker is deployed"));
+check("enqueue dispatches a GitHub worker without losing the durable job on dispatch failure",
+  enqueue.includes("MOTAWERI_GITHUB_TOKEN")
+  && enqueue.includes("MOTAWERI_GITHUB_REPOSITORY")
+  && enqueue.includes("motaweri-build-queued")
+  && enqueue.includes("workerDispatched"));
+check("one-shot GitHub worker workflow uses Supabase secrets and the existing Docker stack",
+  workerWorkflow.includes("repository_dispatch:")
+  && workerWorkflow.includes("SUPABASE_SERVICE_ROLE_KEY")
+  && workerWorkflow.includes("docker compose")
+  && workerWorkflow.includes("docker-compose.worker-actions.yml"));
+check("worker can exit after the durable queue becomes idle",
+  workerMain.includes("MOTAWERI_WORKER_EXIT_WHEN_IDLE")
+  && workerMain.includes("Queue is idle; exiting worker run."));
 
 process.stdout.write("Supabase migration and API checks completed.\n");
