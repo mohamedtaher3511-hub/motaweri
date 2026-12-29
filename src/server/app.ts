@@ -1557,9 +1557,8 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
         return res.status(400).json({ error: 'A quote amount between 1 and 100000 USD and a 10-1000 character scope summary are required' });
       }
       const updated = await setSupabaseProjectQuote(project.id, { amountUsd, approved: false, featuresSummary });
-      const message = await createSupabaseBanjarMessage(project.id,
-        `أصدر المالك عرض سعر للمشروع بقيمة ${amountUsd}. راجع نطاق العمل ووافق عليه قبل بدء التنفيذ.`,
-        { type: 'VIP_QUOTE_ISSUED', amountUsd });
+      const message = await createSupabaseMessage(token, identity, project.id,
+        `أصدر المالك عرض سعر للمشروع بقيمة ${amountUsd}. راجع نطاق العمل ووافق عليه قبل بدء التنفيذ.`);
       return res.status(200).json({ project: mapSupabaseProject(updated), message: mapSupabaseMessage(message) });
     } catch (err) {
       return sendSupabaseError(res, err);
@@ -1691,6 +1690,9 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
       const projects = await listSupabaseProjects(token);
       const project = projects.find((item) => item.id === req.params.projectId);
       if (!project) return res.status(404).json({ error: 'Project not found' });
+      if (project.assigned_to_role === 'VIP_CLIENT' && (!project.quote || project.quote.approved !== true)) {
+        return res.status(409).json({ error: 'Owner-issued VIP quote approval is required before source generation' });
+      }
       if (!process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || !process.env.SUPABASE_URL?.trim()) {
         throw new SupabaseGatewayError(503, 'Server-side Supabase storage is not configured');
       }
