@@ -75,7 +75,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          supabase secrets set             "SUPABASE_ANON_KEY=$SUPABASE_ANON_KEY"             "SUPABASE_SERVICE_ROLE_KEY=$SUPABASE_SERVICE_ROLE_KEY"             "MOTAWERI_GITHUB_TOKEN=$MOTAWERI_GITHUB_TOKEN"             "MOTAWERI_GITHUB_REPOSITORY=mohamedtaher3511-hub/motaweri"             "MOTAWERI_ALLOWED_ORIGIN=$MOTAWERI_ALLOWED_ORIGIN"             --project-ref "$PROJECT_REF"             --yes
+          supabase secrets set \
+            "SUPABASE_ANON_KEY=$SUPABASE_ANON_KEY" \
+            "SUPABASE_SERVICE_ROLE_KEY=$SUPABASE_SERVICE_ROLE_KEY" \
+            "MOTAWERI_GITHUB_TOKEN=$MOTAWERI_GITHUB_TOKEN" \
+            "MOTAWERI_GITHUB_REPOSITORY=mohamedtaher3511-hub/motaweri" \
+            "MOTAWERI_ALLOWED_ORIGIN=$MOTAWERI_ALLOWED_ORIGIN" \
+            --project-ref "$PROJECT_REF" \
+            --yes
 
       - name: Deployment summary
         if: success()
