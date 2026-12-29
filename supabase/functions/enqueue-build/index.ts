@@ -57,6 +57,23 @@ Deno.serve(async (req: Request) => {
   if (!project || project.owner_id !== authData.user.id) return json(404, { error: "Project not found" });
   if (project.platform !== platform) return json(400, { error: "Platform does not match the project" });
 
+  // Confirm the private object exists and verify its actual bytes before queueing.
+  // The worker must still re-check the digest after downloading the archive.
+  const { data: sourceArchive, error: sourceArchiveError } = await admin
+    .storage.from("motaweri-private").download(sourceArchivePath);
+  if (sourceArchiveError || !sourceArchive) {
+    return json(404, { error: "Source archive was not found in private project storage" });
+  }
+  if (sourceArchive.size > 50 * 1024 * 1024) {
+    return json(413, { error: "Source archive exceeds the 50 MB queue upload limit" });
+  }
+  const actualDigest = await crypto.subtle.digest("SHA-256", await sourceArchive.arrayBuffer());
+  const actualSha256 = Array.from(new Uint8Array(actualDigest))
+    .map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  if (actualSha256 !== sourceSha256) {
+    return json(400, { error: "Source archive SHA-256 does not match its uploaded content" });
+  }
+
   const jobId = crypto.randomUUID();
   const { error: insertError } = await admin.from("motaweri_jobs").insert({
     id: jobId,
@@ -66,6 +83,13 @@ Deno.serve(async (req: Request) => {
     payload: { platform, source_archive_path: sourceArchivePath, source_sha256: sourceSha256 },
   });
   if (insertError) return json(500, { error: "Could not enqueue build job" });
+
+  const { error: projectUpdateError } = await admin
+    .from("motaweri_projects").update({ current_job_id: jobId }).eq("id", projectId);
+  if (projectUpdateError) {
+    await admin.from("motaweri_jobs").delete().eq("id", jobId);
+    return json(500, { error: "Could not attach the queued job to its project" });
+  }
 
   // This persists a durable queue item only. The separate worker integration
   // must be deployed before the UI can truthfully show BUILDING or completion.
