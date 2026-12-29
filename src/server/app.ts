@@ -48,6 +48,56 @@ import {
   SupabaseProjectRow,
 } from './supabaseGateway.ts';
 
+
+function createSourceTarGzip(files: Array<{ path: string; content: string }>): Buffer {
+  if (!Array.isArray(files) || files.length === 0 || files.length > 500) {
+    throw new Error('Generated source file count is outside the allowed range');
+  }
+  const chunks: Buffer[] = [];
+  const writeText = (target: Buffer, offset: number, length: number, value: string) => {
+    target.write(value.slice(0, length), offset, length, 'utf8');
+  };
+  const octal = (value: number, width: number) => {
+    const encoded = value.toString(8).padStart(width - 1, '0');
+    if (encoded.length >= width) throw new Error('Generated source archive entry is too large');
+    return `${encoded}\\0`;
+  };
+
+  for (const file of files) {
+    const normalized = String(file.path || '').replace(/\\\\/g, '/');
+    if (!normalized || normalized.startsWith('/') || normalized.split('/').some((part) =>
+      !part || part === '.' || part === '..' || part.includes('\\0')
+    )) {
+      throw new Error('BANJAR generated an unsafe source path');
+    }
+    const name = normalized.split('/').pop() || '';
+    const prefix = normalized.slice(0, normalized.length - name.length - (normalized.includes('/') ? 1 : 0));
+    if (Buffer.byteLength(name) > 100 || Buffer.byteLength(prefix) > 155) {
+      throw new Error('Generated source path exceeds the archive format limit');
+    }
+    const body = Buffer.from(String(file.content ?? ''), 'utf8');
+    const header = Buffer.alloc(512, 0);
+    writeText(header, 0, 100, name);
+    writeText(header, 100, 8, octal(0o644, 8));
+    writeText(header, 108, 8, octal(0, 8));
+    writeText(header, 116, 8, octal(0, 8));
+    writeText(header, 124, 12, octal(body.length, 12));
+    writeText(header, 136, 12, octal(Math.floor(Date.now() / 1000), 12));
+    header.fill(0x20, 148, 156);
+    header[156] = 0x30;
+    writeText(header, 257, 6, 'ustar\\0');
+    writeText(header, 263, 2, '00');
+    writeText(header, 345, 155, prefix);
+    const checksum = header.reduce((sum, byte) => sum + byte, 0);
+    writeText(header, 148, 8, `${checksum.toString(8).padStart(6, '0')}\\0 `);
+    chunks.push(header, body);
+    const remainder = body.length % 512;
+    if (remainder) chunks.push(Buffer.alloc(512 - remainder, 0));
+  }
+  chunks.push(Buffer.alloc(1024, 0));
+  return gzipSync(Buffer.concat(chunks), { level: 9 });
+}
+
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const SESSION_SIGNING_KEY = resolveRequiredSigningKey('SESSION_SECRET', 'session-token');
 
