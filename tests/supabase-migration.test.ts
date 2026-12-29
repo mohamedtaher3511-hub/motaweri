@@ -7,6 +7,7 @@ const initial = fs.readFileSync(path.join(root, "supabase/migrations/20261229000
 const hardening = fs.readFileSync(path.join(root, "supabase/migrations/20261229000200_queue_security_storage.sql"), "utf8");
 const rolePolicy = fs.readFileSync(path.join(root, "supabase/migrations/20261229000300_project_role_insert_policy.sql"), "utf8");
 const projectCreation = fs.readFileSync(path.join(root, "supabase/migrations/20261229000400_secure_project_creation.sql"), "utf8");
+const atomicEnqueue = fs.readFileSync(path.join(root, "supabase/migrations/20261229000500_atomic_build_enqueue.sql"), "utf8");
 const enqueue = fs.readFileSync(path.join(root, "supabase/functions/enqueue-build/index.ts"), "utf8");
 const createProject = fs.readFileSync(path.join(root, "supabase/functions/create-project/index.ts"), "utf8");
 const gateway = fs.readFileSync(path.join(root, "src/server/supabaseGateway.ts"), "utf8");
@@ -42,6 +43,20 @@ check("project creation is authenticated and derives role and quote from profile
   && /select role into caller_role/i.test(projectCreation)
   && /assigned_to_role, quote/i.test(projectCreation)
   && /grant execute on function public\.motaweri_create_project\(text, text, text\) to authenticated/i.test(projectCreation));
+check("VIP projects remain unquoted until the owner completes consultation",
+  /if caller_role = 'VIP_CLIENT' then\\s+-- VIP pricing is project-specific[\\s\\S]*?project_quote := null/i.test(projectCreation)
+  && /amountUsd/.test(projectCreation)
+  && /approved', false/.test(projectCreation) === false);
+check("build enqueue is serialized per project and service-role only",
+  /for update/i.test(atomicEnqueue)
+  && /current_job_id is not null/i.test(atomicEnqueue)
+  && /existing_status not in \\('COMPLETED','FAILED','CANCELLED'\\)/i.test(atomicEnqueue)
+  && /grant execute on function public\\.motaweri_enqueue_build\\(text,text,uuid,text,jsonb\\) to service_role/i.test(atomicEnqueue));
+check("enqueue edge function uses atomic RPC and origin-restricted CORS",
+  /rpc\\("motaweri_enqueue_build"/.test(enqueue)
+  && !/Access-Control-Allow-Origin": "\*"/.test(enqueue)
+  && /MOTAWERI_ALLOWED_ORIGIN/.test(enqueue)
+  && /json\\(409, \\{ error: "This project already has an active build" \}, origin\\)/.test(enqueue));
 check("free trials are atomically limited to one per user and platform",
   /primary key \(user_id, platform\)/i.test(projectCreation)
   && /on conflict \(user_id, platform\) do nothing/i.test(projectCreation)
