@@ -1,0 +1,53 @@
+name: MOTAWERI BANJAR Generation Worker
+
+on:
+  repository_dispatch:
+    types: [motaweri-generation-queued]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: motaweri-banjar-generation-queue
+  cancel-in-progress: false
+
+jobs:
+  generate:
+    name: Generate approved BANJAR source projects
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      NODE_ENV: production
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      BANJAR_AI_PROVIDER: gemini
+      MOTAWERI_GENERATION_WORKER_NAME: github-actions-banjar
+      MOTAWERI_GENERATION_IDLE_POLLS: "3"
+      MOTAWERI_GENERATION_POLL_MS: "5000"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate server-only secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SUPABASE_URL"
+          test -n "$SUPABASE_SERVICE_ROLE_KEY"
+          test -n "$GEMINI_API_KEY"
+          echo "Supabase and BANJAR AI secrets are present; values are not printed."
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run ephemeral BANJAR generation worker
+        run: npx tsx worker/generationRunner.ts
