@@ -40,6 +40,7 @@ supabase db push --linked
 echo "Deploying authenticated Edge Functions..."
 supabase functions deploy create-project
 supabase functions deploy enqueue-build
+supabase functions deploy enqueue-generation
 
 echo "Configuring Supabase Edge Function secrets..."
 supabase secrets set \
