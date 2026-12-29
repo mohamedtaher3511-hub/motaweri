@@ -4,7 +4,7 @@ set -Eeuo pipefail
 # Deploy MOTAWERI's committed database migrations and Edge Functions.
 # Secrets are read from this local shell and never printed or committed.
 
-required=(SUPABASE_ACCESS_TOKEN SUPABASE_PROJECT_REF SUPABASE_URL SUPABASE_ANON_KEY SUPABASE_SERVICE_ROLE_KEY MOTAWERI_GITHUB_TOKEN MOTAWERI_ALLOWED_ORIGIN)
+required=(SUPABASE_ACCESS_TOKEN SUPABASE_PROJECT_REF SUPABASE_URL SUPABASE_ANON_KEY SUPABASE_SERVICE_ROLE_KEY MOTAWERI_GITHUB_TOKEN MOTAWERI_ALLOWED_ORIGIN GEMINI_API_KEY)
 missing=()
 for name in "${required[@]}"; do
   if [[ -z "${!name:-}" ]]; then missing+=("$name"); fi
@@ -55,6 +55,7 @@ echo "Configuring GitHub Actions worker secrets..."
 printf '%s' "$SUPABASE_URL" | gh secret set SUPABASE_URL --repo "$repo"
 printf '%s' "$SUPABASE_ANON_KEY" | gh secret set SUPABASE_ANON_KEY --repo "$repo"
 printf '%s' "$SUPABASE_SERVICE_ROLE_KEY" | gh secret set SUPABASE_SERVICE_ROLE_KEY --repo "$repo"
+printf '%s' "$GEMINI_API_KEY" | gh secret set GEMINI_API_KEY --repo "$repo"
 
 echo "Deployment setup completed. No secret values were printed."
 echo "Next: run the MOTAWERI Supabase Build Worker workflow manually once to verify worker startup."
