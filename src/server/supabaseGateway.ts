@@ -195,7 +195,7 @@ export async function createSupabaseBanjarMessage(
   body: string,
   metadata: Record<string, unknown>,
 ): Promise<SupabaseMessageRow> {
-  const url = process.env.SUPABASE_URL?.trim().replace(/\\/+$/, "");
+  const url = process.env.SUPABASE_URL?.trim().replace(/\/+$/, "");
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
   if (!url || !serviceKey) {
     throw new SupabaseGatewayError(503, "BANJAR server persistence is not configured (SUPABASE_SERVICE_ROLE_KEY required)");
