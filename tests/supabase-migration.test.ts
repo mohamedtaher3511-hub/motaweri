@@ -359,7 +359,7 @@ check("workspace read Edge Function authenticates users and exposes only RLS-sco
   && workspaceRead.includes("motaweri_jobs")
   && workspaceRead.includes("motaweri_artifacts")
   && !workspaceRead.includes("SUPABASE_SERVICE_ROLE_KEY")
-  && !workspaceRead.includes("\\"Access-Control-Allow-Origin\\": \\\"*\\""));
+  && !workspaceRead.includes('"Access-Control-Allow-Origin": "*"'));
 check("workspace config exposes only Supabase URL and public anon key",
   workspaceRead.includes('view === "config"')
   && workspaceRead.includes("anonKey")
