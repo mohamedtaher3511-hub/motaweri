@@ -17,6 +17,7 @@ const queueControls = read("supabase/migrations/20261229001000_job_pause_resume.
 const banjarGeneration = read("supabase/migrations/20261230000100_banjar_generation_queue.sql");
 const generationEdge = read("supabase/functions/enqueue-generation/index.ts");
 const workspaceRead = read("supabase/functions/workspace-read/index.ts");
+const workspaceAction = read("supabase/functions/workspace-action/index.ts");
 const generationWorker = read("worker/generationRunner.ts");
 const generationWorkflow = read(".github/workflows/supabase-generation-worker.yml");
 const enqueue = read("supabase/functions/enqueue-build/index.ts");
@@ -398,3 +399,21 @@ check("manual Supabase deployment configures workspace-read and all required Edg
   && deployScript.includes("MOTAWERI_ALLOWED_ORIGIN=$MOTAWERI_ALLOWED_ORIGIN")
   && deployScript.includes("GEMINI_API_KEY")
   && deployScript.includes("gh secret set GEMINI_API_KEY"));
+
+check("workspace action Edge Function authenticates project access and keeps privileged storage signing server-side",
+  workspaceAction.includes('auth.getUser()')
+  && workspaceAction.includes('.from("motaweri_projects")')
+  && workspaceAction.includes('motaweri_set_job_queue_state')
+  && workspaceAction.includes('.from("motaweri_artifacts")')
+  && workspaceAction.includes('createSignedUrl(artifact.storage_path, 300)')
+  && workspaceAction.includes('artifact.verified')
+  && !workspaceAction.includes('"Access-Control-Allow-Origin": "*"'));
+check("workspace UI routes pause/resume and verified artifact downloads through Supabase Edge Function",
+  supabaseUi.includes("action: 'job-state'")
+  && supabaseUi.includes("action: 'artifact-download'")
+  && supabaseUi.includes("'/functions/v1/workspace-action'")
+  && !supabaseUi.includes("/api/v2/projects/"));
+check("workspace action function is type-checked and deployed by both Supabase deployment paths",
+  read(".github/workflows/ci.yml").includes("supabase/functions/workspace-action/index.ts")
+  && read(".github/workflows/deploy-supabase.yml").includes("supabase functions deploy workspace-action")
+  && read("scripts/deploy-supabase.sh").includes("supabase functions deploy workspace-action"));
