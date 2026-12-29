@@ -9,6 +9,7 @@ const hardening = read("supabase/migrations/20261229000200_queue_security_storag
 const rolePolicy = read("supabase/migrations/20261229000300_project_role_insert_policy.sql");
 const projectCreation = read("supabase/migrations/20261229000400_secure_project_creation.sql");
 const atomicEnqueue = read("supabase/migrations/20261229000500_atomic_build_enqueue.sql");
+const trialRead = read("supabase/migrations/20261229000600_trial_usage_read_rpc.sql");
 const enqueue = read("supabase/functions/enqueue-build/index.ts");
 const createProject = read("supabase/functions/create-project/index.ts");
 const gateway = read("src/server/supabaseGateway.ts");
@@ -23,7 +24,7 @@ const pairedDollarQuotes = (source: string) =>
   (source.match(/as \$\$/g) || []).length === (source.match(/^\$\$;$/gm) || []).length;
 
 check("all database functions use paired PostgreSQL dollar quotes",
-  [initial, hardening, rolePolicy, projectCreation, atomicEnqueue].every(pairedDollarQuotes));
+  [initial, hardening, rolePolicy, projectCreation, atomicEnqueue, trialRead].every(pairedDollarQuotes));
 check("tenant tables have RLS enabled",
   ["motaweri_profiles", "motaweri_projects", "motaweri_jobs", "motaweri_messages", "motaweri_artifacts"]
     .every((table) => initial.includes(`alter table public.${table} enable row level security`)));
@@ -48,6 +49,14 @@ check("VIP projects stay unquoted until owner consultation",
   projectCreation.includes("if caller_role = 'VIP_CLIENT' then")
   && projectCreation.includes("project_quote := null;")
   && !projectCreation.includes("'approved', false"));
+check("trial usage RPC exposes only the authenticated caller's ledger rows",
+  trialRead.includes("where usage.user_id = auth.uid()")
+  && trialRead.includes("grant execute on function public.motaweri_get_trial_usage() to authenticated")
+  && trialRead.includes("revoke all on function public.motaweri_get_trial_usage() from public, anon"));
+check("server reads consumed trials from the protected ledger RPC",
+  gateway.includes("/rest/v1/rpc/motaweri_get_trial_usage")
+  && gateway.includes('item.platform === "ANDROID"')
+  && gateway.includes('item.platform === "WEBSITE"'));
 check("free trials are atomically limited to one per user and platform",
   projectCreation.includes("primary key (user_id, platform)")
   && projectCreation.includes("on conflict (user_id, platform) do nothing")
