@@ -10,7 +10,7 @@ function corsHeaders(origin: string | null) {
     "Vary": "Origin",
   };
 }
-function json(status: number, body: Record<string, unknown>, origin: string | null) {
+function json(status: number, body: unknown, origin: string | null) {
   return new Response(JSON.stringify(body), {
     status,
     headers: { ...corsHeaders(origin), "Content-Type": "application/json" },
