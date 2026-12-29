@@ -31,7 +31,7 @@ It enables row-level security, defaults new signups to `REGULAR_CLIENT`, protect
 
 When both `SUPABASE_URL` and `SUPABASE_ANON_KEY` are configured on the API server, the app serves the Supabase workspace instead of silently selecting a legacy demo account. The browser obtains only the public URL and anon key from `/api/v2/auth/config`, signs users in through Supabase Auth, and sends the resulting access token to the server's `/api/v2` identity, project, and message endpoints. New accounts receive the database trigger's default `REGULAR_CLIENT` profile; users cannot select or promote their own role. The OWNER role must be provisioned by a trusted administrator outside the signup flow.
 
-The initial Supabase workspace currently supports signup/sign-in, project listing and creation, and persisted project messages. It does not yet migrate legacy accounts or their old file-backed projects, nor does it yet connect the old BANJAR consultation/spec-generation actions or source-archive upload UI to the new Supabase flow. Keep legacy data intact until a verified account-linking and migration procedure is implemented.
+The Supabase workspace supports signup/sign-in, project listing and creation, and persisted project messages. Project chat now invokes BANJAR's consultation-question generator on the server and stores the reply as a BANJAR message using `SUPABASE_SERVICE_ROLE_KEY`; the key is never returned by `/api/v2/auth/config` or sent to the browser. If this server secret is absent, chat returns an explicit 503 before saving the user's message. The consultation response records whether it came from a configured AI provider or the clearly labelled fallback template. This is consultation only: answer-to-PRD generation, client PRD approval, source archive upload, and automatic build enqueue are not yet connected to this workspace. Legacy accounts and old file-backed projects are not migrated; keep legacy data intact until a verified account-linking procedure is implemented.
 
 ## Supabase worker runtime
 
@@ -55,7 +55,7 @@ The hosted worker runs until the durable queue is idle or the GitHub Actions job
 - Migrate identity first: the current Express app uses custom `UserAccount` IDs and `SESSION_SECRET` tokens, while Supabase tables require `auth.users` UUIDs and Supabase JWTs. Define and test an explicit account-link/migration path before routing existing users to Supabase; do not silently create duplicate accounts or reset owner/VIP roles.
 - Replace the Express JSON-file store with a typed Supabase repository adapter while preserving the existing API contracts.
 - Move source archives and build outputs to a private Storage bucket; issue short-lived signed download links only after ownership checks.
-- Add authenticated Edge Functions for pause/resume, progress, artifact registration, and owner-only role/quote management. `create-project` and `enqueue-build` are only the first endpoints; they are not yet wired into the React app.
+- Add authenticated endpoints for consultation answers, PRD generation and approval, pause/resume, progress, artifact registration, and owner-only role/quote management. The source-archive upload UI and automatic build enqueue are still pending.
 - Add a GitHub Actions `workflow_dispatch` worker that claims jobs, validates lease tokens, builds Android/web artifacts in the existing isolated Docker builders, and writes progress/results.
 - Add integration tests against a real Supabase project for RLS (client A cannot read client B), owner/VIP permissions, one-time trial enforcement under concurrent requests, lease expiry/retry, artifact hashes, and disconnect/reconnect behavior. The current `test:supabase` suite is static source validation, not a live database test.
 - Keep Gemini and GitHub credentials server-side. Never put Supabase service-role keys, Gemini keys, or GitHub tokens in the browser bundle or APK.
@@ -67,8 +67,9 @@ Supabase free resources and GitHub Actions minutes/storage have quotas and can c
 ## Secrets and configuration
 
 Do not commit secrets. Configure them only in the corresponding provider's secret manager after the integration is implemented:
+- MOTAWERI API server secrets: `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY` (the service-role key is required for trusted BANJAR message persistence and must remain server-side only).
 - Supabase Edge Function secrets: GitHub dispatch credential and repository identifier.
-- GitHub Actions repository secrets: Supabase project URL and service-role key (server-side only).
+- GitHub Actions repository secrets: Supabase project URL, anon key, and service-role key (worker-only, server-side).
 - Supabase Edge Function secrets: Gemini API key, if code generation is performed in Edge Functions.
 
 The public Supabase anon/publishable key may be used by the client only with correct RLS. The service-role key is never public.
