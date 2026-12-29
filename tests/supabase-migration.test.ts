@@ -14,6 +14,8 @@ const workerCallbacks = read("supabase/migrations/20261229000700_worker_callback
 const enqueue = read("supabase/functions/enqueue-build/index.ts");
 const createProject = read("supabase/functions/create-project/index.ts");
 const gateway = read("src/server/supabaseGateway.ts");
+const supabaseWorker = read("worker/supabaseClient.ts");
+const workerMain = read("worker/worker.ts");
 const api = read("src/server/app.ts");
 
 function check(name: string, condition: unknown) {
@@ -41,6 +43,21 @@ check("worker completion requires passing tests and a verified platform artifact
   workerCallbacks.includes("A passing test report is required to complete a build")
   && workerCallbacks.includes("A verified platform artifact is required to complete a build")
   && workerCallbacks.includes("a.verified = true"));
+check("Supabase worker claims jobs with service credentials and short-lived source URLs",
+  supabaseWorker.includes("SUPABASE_SERVICE_ROLE_KEY")
+  && supabaseWorker.includes("motaweri_claim_next_job")
+  && supabaseWorker.includes("signedStorageUrl(sourcePath, 60 * 60)"));
+check("Supabase worker verifies stored artifacts before registering them",
+  supabaseWorker.includes("motaweri-private")
+  && supabaseWorker.includes("Uploaded artifact failed SHA-256 read-back verification")
+  && supabaseWorker.includes("verified: true"));
+check("Supabase worker sends progress, completion, and failure through lease RPCs",
+  supabaseWorker.includes("motaweri_update_job_progress")
+  && supabaseWorker.includes("motaweri_complete_job")
+  && supabaseWorker.includes("motaweri_fail_job"));
+check("existing isolated Docker builder can select the Supabase queue backend",
+  workerMain.includes("MOTAWERI_WORKER_BACKEND")
+  && workerMain.includes("new SupabaseWorkerApiClient(config)"));
 check("worker callback RPCs are restricted to service role",
   workerCallbacks.includes("grant execute on function public.motaweri_update_job_progress")
   && workerCallbacks.includes("to service_role")
