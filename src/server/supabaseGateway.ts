@@ -1,0 +1,163 @@
+export type SupabaseRole = "OWNER" | "REGULAR_CLIENT" | "VIP_CLIENT";
+
+export interface SupabaseIdentity {
+  id: string;
+  email: string;
+  name: string;
+  role: SupabaseRole;
+  freeTrialUsed: { androidApp: boolean; website: boolean };
+}
+
+export interface SupabaseProjectRow {
+  id: string;
+  owner_id: string;
+  title: string;
+  description: string;
+  platform: "ANDROID" | "WEBSITE";
+  assigned_to_role: SupabaseRole;
+  current_job_id: string | null;
+  quote: { amountUsd: number; approved: boolean; featuresSummary: string } | null;
+  versions: unknown[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SupabaseMessageRow {
+  id: string;
+  project_id: string;
+  sender: "USER" | "BANJAR" | "OWNER" | "SYSTEM";
+  body: string;
+  metadata: Record<string, unknown>;
+  created_at: string;
+}
+
+export class SupabaseGatewayError extends Error {
+  constructor(public readonly status: number, message: string) {
+    super(message);
+    this.name = "SupabaseGatewayError";
+  }
+}
+
+function getConfig() {
+  const url = process.env.SUPABASE_URL?.trim().replace(/\/+$/, "");
+  const anonKey = process.env.SUPABASE_ANON_KEY?.trim();
+  if (!url || !anonKey) {
+    throw new SupabaseGatewayError(503, "Supabase authentication is not configured");
+  }
+  return { url, anonKey };
+}
+
+async function requestJson<T>(
+  url: string,
+  anonKey: string,
+  token: string,
+  route: string,
+  init: RequestInit = {},
+): Promise<T> {
+  const response = await fetch(`${url}${route}`, {
+    ...init,
+    headers: {
+      apikey: anonKey,
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      ...(init.headers || {}),
+    },
+  });
+  const raw = await response.text();
+  let data: any = null;
+  try { data = raw ? JSON.parse(raw) : null; } catch { data = null; }
+  if (!response.ok) {
+    const message = typeof data?.message === "string" ? data.message
+      : typeof data?.msg === "string" ? data.msg : "Supabase request failed";
+    throw new SupabaseGatewayError(response.status, message);
+  }
+  return data as T;
+}
+
+export async function authenticateSupabaseToken(token: string): Promise<SupabaseIdentity> {
+  const { url, anonKey } = getConfig();
+  const authUser = await requestJson<{ id: string; email?: string; user_metadata?: Record<string, unknown> }>(
+    url, anonKey, token, "/auth/v1/user",
+  );
+  if (!authUser?.id) throw new SupabaseGatewayError(401, "Invalid Supabase session");
+
+  const query = new URLSearchParams({
+    select: "id,display_name,role,free_trial_android_used,free_trial_website_used",
+    id: `eq.${authUser.id}`,
+  });
+  const profiles = await requestJson<Array<{
+    id: string;
+    display_name: string;
+    role: string;
+    free_trial_android_used: boolean;
+    free_trial_website_used: boolean;
+  }>>(url, anonKey, token, `/rest/v1/motaweri_profiles?${query.toString()}`);
+  const profile = profiles[0];
+  if (!profile || !["OWNER", "REGULAR_CLIENT", "VIP_CLIENT"].includes(profile.role)) {
+    throw new SupabaseGatewayError(403, "Supabase account profile is not provisioned");
+  }
+
+  return {
+    id: profile.id,
+    email: authUser.email || "",
+    name: profile.display_name || String(authUser.user_metadata?.name || ""),
+    role: profile.role as SupabaseRole,
+    freeTrialUsed: {
+      androidApp: Boolean(profile.free_trial_android_used),
+      website: Boolean(profile.free_trial_website_used),
+    },
+  };
+}
+
+export async function listSupabaseProjects(token: string): Promise<SupabaseProjectRow[]> {
+  const { url, anonKey } = getConfig();
+  const query = new URLSearchParams({ select: "*", order: "updated_at.desc" });
+  return requestJson(url, anonKey, token, `/rest/v1/motaweri_projects?${query.toString()}`);
+}
+
+export async function createSupabaseProject(
+  token: string,
+  input: { title: string; description: string; platform: "ANDROID" | "WEBSITE" },
+): Promise<SupabaseProjectRow> {
+  const { url, anonKey } = getConfig();
+  const result = await requestJson<{ project: SupabaseProjectRow }>(
+    url, anonKey, token, "/functions/v1/create-project",
+    { method: "POST", body: JSON.stringify(input) },
+  );
+  if (!result?.project?.id) throw new SupabaseGatewayError(502, "Project creation returned no project");
+  return result.project;
+}
+
+export async function listSupabaseMessages(token: string, projectId: string): Promise<SupabaseMessageRow[]> {
+  const { url, anonKey } = getConfig();
+  const query = new URLSearchParams({
+    select: "*",
+    project_id: `eq.${projectId}`,
+    order: "created_at.asc",
+  });
+  return requestJson(url, anonKey, token, `/rest/v1/motaweri_messages?${query.toString()}`);
+}
+
+export async function createSupabaseMessage(
+  token: string,
+  identity: SupabaseIdentity,
+  projectId: string,
+  body: string,
+): Promise<SupabaseMessageRow> {
+  const { url, anonKey } = getConfig();
+  const rows = await requestJson<SupabaseMessageRow[]>(
+    url, anonKey, token, "/rest/v1/motaweri_messages?select=*",
+    {
+      method: "POST",
+      headers: { Prefer: "return=representation" },
+      body: JSON.stringify({
+        id: `msg_${crypto.randomUUID()}`,
+        project_id: projectId,
+        sender: identity.role === "OWNER" ? "OWNER" : "USER",
+        body,
+      }),
+    },
+  );
+  if (!rows?.[0]) throw new SupabaseGatewayError(502, "Message creation returned no message");
+  return rows[0];
+}
