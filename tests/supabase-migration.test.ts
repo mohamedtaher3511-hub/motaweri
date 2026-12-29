@@ -5,6 +5,7 @@ import path from "node:path";
 const root = process.cwd();
 const initial = fs.readFileSync(path.join(root, "supabase/migrations/20261229000100_initial_core.sql"), "utf8");
 const hardening = fs.readFileSync(path.join(root, "supabase/migrations/20261229000200_queue_security_storage.sql"), "utf8");
+const rolePolicy = fs.readFileSync(path.join(root, "supabase/migrations/20261229000300_project_role_insert_policy.sql"), "utf8");
 const enqueue = fs.readFileSync(path.join(root, "supabase/functions/enqueue-build/index.ts"), "utf8");
 
 function check(name: string, condition: unknown) {
@@ -25,8 +26,11 @@ check("raw lease token is hashed before persistence",
 check("worker RPCs are not executable by client roles",
   /revoke all on function public\.motaweri_claim_next_job\(text\) from public, anon, authenticated/i.test(initial)
   && /grant execute on function public\.motaweri_claim_next_job\(text\) to service_role/i.test(initial));
-check("clients cannot promote a new project to VIP or OWNER",
-  /assigned_to_role = 'REGULAR_CLIENT'/i.test(hardening));
+check("project inserts derive role from the protected server-managed profile",
+  /assigned_to_role = \(\s*select p\.role\s*from public\.motaweri_profiles p\s*where p\.id = auth\.uid\(\)/i.test(rolePolicy)
+  && /owner_id = auth\.uid\(\)/i.test(rolePolicy)
+  && /quote is null/i.test(rolePolicy)
+  && /current_job_id is null/i.test(rolePolicy));
 check("source and artifact storage bucket is private",
   /values \(\s*'motaweri-private',\s*'motaweri-private',\s*false/is.test(hardening));
 check("storage object policies scope paths to authenticated user",
