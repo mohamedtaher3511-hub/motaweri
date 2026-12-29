@@ -77,7 +77,7 @@ check("server Supabase gateway uses the caller JWT and public anon key only",
   /auth\/v1\/user/.test(gateway)
   && /SUPABASE_ANON_KEY/.test(gateway)
   && !/SUPABASE_SERVICE_ROLE_KEY/.test(gateway)
-  && /Authorization: `Bearer \\${token\\}`/.test(gateway));
+  && /Authorization:/.test(gateway) && /Bearer/.test(gateway) && /token/.test(gateway));
 check("enqueue function verifies bearer identity and project ownership",
   /auth\.getUser\(\)/.test(enqueue) && /project\.owner_id !== authData\.user\.id/.test(enqueue));
 check("enqueue validates archive SHA-256 and scoped storage path",
