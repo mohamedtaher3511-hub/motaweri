@@ -22,7 +22,7 @@ import {
   MessageSquare,
 } from 'lucide-react';
 
-export default function App() {
+function LegacyApp() {
   const [users, setUsers] = useState<UserAccount[]>([]);
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
   const [authToken, setAuthToken] = useState<string | null>(null);
@@ -677,4 +677,26 @@ export default function App() {
 
     </div>
   );
+}
+
+
+// Prefer the authenticated Supabase workspace whenever the server is configured.
+// The legacy demo/session UI remains available only as a compatibility fallback.
+export default function App() {
+  const [mode, setMode] = useState<'checking' | 'supabase' | 'legacy'>('checking');
+  useEffect(() => {
+    let active = true;
+    fetch('/api/v2/auth/config')
+      .then((response) => response.ok ? response.json() : null)
+      .then((config) => {
+        if (active) setMode(config?.enabled === true ? 'supabase' : 'legacy');
+      })
+      .catch(() => { if (active) setMode('legacy'); });
+    return () => { active = false; };
+  }, []);
+
+  if (mode === 'checking') {
+    return <div className="min-h-screen bg-slate-950 text-slate-200 grid place-items-center" dir="rtl">جارٍ تحميل مساحة العمل الآمنة...</div>;
+  }
+  return mode === 'supabase' ? <SupabaseWorkspace /> : <LegacyApp />;
 }
