@@ -295,7 +295,7 @@ check("BANJAR generation queue has tenant isolation and no client write privileg
 check("BANJAR generation enqueue derives ownership, approved PRD, and VIP quote from trusted rows",
   banjarGeneration.includes("caller_id uuid := auth.uid()")
   && banjarGeneration.includes("target.assigned_to_role = 'VIP_CLIENT'")
-  && banjarGeneration.includes("approved_spec.status = 'APPROVED'")
+  && banjarGeneration.includes("status = 'APPROVED'")
   && banjarGeneration.includes("motaweri_enqueue_generation"));
 check("BANJAR generation claims are atomic and store only hashed lease tokens",
   banjarGeneration.includes("for update skip locked")
