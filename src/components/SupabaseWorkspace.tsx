@@ -249,10 +249,11 @@ export const SupabaseWorkspace: React.FC = () => {
     event.preventDefault();
     setBusy(true); setError('');
     try {
-      const created = await api<Project>('/api/v2/projects', {
+      const result = await api<{ project: any }>('/functions/v1/create-project', {
         method: 'POST',
         body: JSON.stringify({ title: newTitle, description: newDescription, platform: newPlatform }),
       });
+      const created = mapProject(result.project);
       setProjects((items) => [created, ...items]);
       setSelected(created);
       setNewTitle(''); setNewDescription('');
