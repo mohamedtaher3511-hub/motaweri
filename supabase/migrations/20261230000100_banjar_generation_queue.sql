@@ -199,7 +199,7 @@ begin
 
   expected_prefix := task_row.user_id::text || '/' || task_row.project_id || '/' || task_row.id::text || '/';
   if task_row.status <> 'GENERATING'
-    or task_row.lease_expires_at <= now()
+    or task_row.lease_expires_at is null or task_row.lease_expires_at <= now()
     or task_row.lease_token_hash <> encode(digest(p_lease_token, 'sha256'), 'hex') then
     return false;
   end if;
@@ -244,7 +244,7 @@ begin
   where id = p_task_id for update;
   if not found then return 'NOT_FOUND'; end if;
   if task_row.status <> 'GENERATING'
-    or task_row.lease_expires_at <= now()
+    or task_row.lease_expires_at is null or task_row.lease_expires_at <= now()
     or task_row.lease_token_hash <> encode(digest(p_lease_token, 'sha256'), 'hex') then
     return 'LEASE_LOST';
   end if;
