@@ -119,10 +119,23 @@ export const SupabaseWorkspace: React.FC = () => {
 
   useEffect(() => {
     let active = true;
-    void fetch(workspaceEndpoint('config'))
-      .then((response) => readJson<PublicAuthConfig>(response))
-      .then((value) => { if (active) setConfig(value); })
-      .catch((reason) => { if (active) setError(reason instanceof Error ? reason.message : 'تعذر تحميل إعدادات الدخول'); });
+    const publicUrl = import.meta.env.VITE_SUPABASE_URL as string | undefined;
+    const publicAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined;
+    if (publicUrl && publicAnonKey) {
+      setConfig({ enabled: true, url: publicUrl, anonKey: publicAnonKey });
+    } else {
+      // Preserve the self-hosted Express configuration path until a static deployment
+      // supplies the public Vite variables at build time.
+      void fetch('/api/v2/auth/config')
+        .then((response) => readJson<PublicAuthConfig>(response))
+        .then((value) => { if (active) setConfig(value); })
+        .catch((reason) => {
+          if (active) {
+            setConfig({ enabled: false });
+            setError(reason instanceof Error ? reason.message : 'تعذر تحميل إعدادات الدخول');
+          }
+        });
+    }
     const stored = localStorage.getItem(SESSION_KEY);
     if (stored) {
       try { setSession(JSON.parse(stored) as Session); } catch { localStorage.removeItem(SESSION_KEY); }
