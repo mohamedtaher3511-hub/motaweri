@@ -82,20 +82,26 @@ export async function authenticateSupabaseToken(token: string): Promise<Supabase
   if (!authUser?.id) throw new SupabaseGatewayError(401, "Invalid Supabase session");
 
   const query = new URLSearchParams({
-    select: "id,display_name,role,free_trial_android_used,free_trial_website_used",
+    select: "id,display_name,role",
     id: `eq.${authUser.id}`,
   });
   const profiles = await requestJson<Array<{
     id: string;
     display_name: string;
     role: string;
-    free_trial_android_used: boolean;
-    free_trial_website_used: boolean;
   }>>(url, anonKey, token, `/rest/v1/motaweri_profiles?${query.toString()}`);
   const profile = profiles[0];
   if (!profile || !["OWNER", "REGULAR_CLIENT", "VIP_CLIENT"].includes(profile.role)) {
     throw new SupabaseGatewayError(403, "Supabase account profile is not provisioned");
   }
+
+  const usedPlatforms = await requestJson<Array<{ platform: "ANDROID" | "WEBSITE" }>>(
+    url,
+    anonKey,
+    token,
+    "/rest/v1/rpc/motaweri_get_trial_usage",
+    { method: "POST", body: "{}" },
+  );
 
   return {
     id: profile.id,
@@ -103,8 +109,8 @@ export async function authenticateSupabaseToken(token: string): Promise<Supabase
     name: profile.display_name || String(authUser.user_metadata?.name || ""),
     role: profile.role as SupabaseRole,
     freeTrialUsed: {
-      androidApp: Boolean(profile.free_trial_android_used),
-      website: Boolean(profile.free_trial_website_used),
+      androidApp: usedPlatforms.some((item) => item.platform === "ANDROID"),
+      website: usedPlatforms.some((item) => item.platform === "WEBSITE"),
     },
   };
 }
