@@ -9,6 +9,8 @@ const rolePolicy = fs.readFileSync(path.join(root, "supabase/migrations/20261229
 const projectCreation = fs.readFileSync(path.join(root, "supabase/migrations/20261229000400_secure_project_creation.sql"), "utf8");
 const enqueue = fs.readFileSync(path.join(root, "supabase/functions/enqueue-build/index.ts"), "utf8");
 const createProject = fs.readFileSync(path.join(root, "supabase/functions/create-project/index.ts"), "utf8");
+const gateway = fs.readFileSync(path.join(root, "src/server/supabaseGateway.ts"), "utf8");
+const api = fs.readFileSync(path.join(root, "src/server/app.ts"), "utf8");
 
 function check(name: string, condition: unknown) {
   assert.ok(condition, name);
@@ -59,6 +61,23 @@ check("create-project validates input and handles exhausted free trials",
   /title\.length > 120/.test(createProject)
   && /description\.length > 10000/.test(createProject)
   && /error\.code === "23505"/.test(createProject));
+check("enqueue verifies private source archive existence and actual SHA-256",
+  /storage\.from\("motaweri-private"\)\.download\(sourceArchivePath\)/.test(enqueue)
+  && /crypto\.subtle\.digest\("SHA-256"/.test(enqueue)
+  && /actualSha256 !== sourceSha256/.test(enqueue));
+check("queued job is linked back to its project and rolled back on update failure",
+  /update\(\{ current_job_id: jobId \}\)/.test(enqueue)
+  && /motaweri_jobs"\)\.delete\(\)\.eq\("id", jobId\)/.test(enqueue));
+check("server exposes Supabase JWT routes for identity, projects, messages, and builds",
+  /\/api\/v2\/me/.test(api)
+  && /\/api\/v2\/projects/.test(api)
+  && /\/api\/v2\/projects\/:projectId\/messages/.test(api)
+  && /\/api\/v2\/projects\/:projectId\/builds/.test(api));
+check("server Supabase gateway uses the caller JWT and public anon key only",
+  /auth\/v1\/user/.test(gateway)
+  && /SUPABASE_ANON_KEY/.test(gateway)
+  && !/SUPABASE_SERVICE_ROLE_KEY/.test(gateway)
+  && /Authorization: `Bearer \\${token\\}`/.test(gateway));
 check("enqueue function verifies bearer identity and project ownership",
   /auth\.getUser\(\)/.test(enqueue) && /project\.owner_id !== authData\.user\.id/.test(enqueue));
 check("enqueue validates archive SHA-256 and scoped storage path",
