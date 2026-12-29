@@ -6,6 +6,7 @@ const root = process.cwd();
 const initial = fs.readFileSync(path.join(root, "supabase/migrations/20261229000100_initial_core.sql"), "utf8");
 const hardening = fs.readFileSync(path.join(root, "supabase/migrations/20261229000200_queue_security_storage.sql"), "utf8");
 const rolePolicy = fs.readFileSync(path.join(root, "supabase/migrations/20261229000300_project_role_insert_policy.sql"), "utf8");
+const projectCreation = fs.readFileSync(path.join(root, "supabase/migrations/20261229000400_secure_project_creation.sql"), "utf8");
 const enqueue = fs.readFileSync(path.join(root, "supabase/functions/enqueue-build/index.ts"), "utf8");
 
 function check(name: string, condition: unknown) {
@@ -31,6 +32,16 @@ check("project inserts derive role from the protected server-managed profile",
   && /owner_id = auth\.uid\(\)/i.test(rolePolicy)
   && /quote is null/i.test(rolePolicy)
   && /current_job_id is null/i.test(rolePolicy));
+check("project creation is authenticated and derives role and quote from profile",
+  /caller_id uuid := auth\.uid\(\)/i.test(projectCreation)
+  && /select role into caller_role/i.test(projectCreation)
+  && /assigned_to_role, quote/i.test(projectCreation)
+  && /grant execute on function public\.motaweri_create_project\(text, text, text\) to authenticated/i.test(projectCreation));
+check("free trials are atomically limited to one per user and platform",
+  /primary key \(user_id, platform\)/i.test(projectCreation)
+  && /on conflict \(user_id, platform\) do nothing/i.test(projectCreation)
+  && /if not found then\s+raise exception 'Free trial already used/i.test(projectCreation)
+  && /revoke all on public\.motaweri_trial_usage from public, anon, authenticated/i.test(projectCreation));
 check("source and artifact storage bucket is private",
   /values \(\s*'motaweri-private',\s*'motaweri-private',\s*false/is.test(hardening));
 check("storage object policies scope paths to authenticated user",
