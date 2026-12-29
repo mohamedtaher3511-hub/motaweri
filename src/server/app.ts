@@ -43,6 +43,7 @@ import {
   createSupabaseProject,
   enqueueSupabaseBuild,
   listSupabaseMessages,
+  listSupabaseProjectJobs,
   listSupabaseProjects,
   SupabaseGatewayError,
   SupabaseIdentity,
@@ -1742,6 +1743,22 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
         sourceSha256,
       });
       return res.status(202).json(result);
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.get('/api/v2/projects/:projectId/jobs', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    try {
+      await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      if (!projects.some((project) => project.id === req.params.projectId)) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      const jobs = await listSupabaseProjectJobs(token, req.params.projectId);
+      return res.json(jobs);
     } catch (err) {
       return sendSupabaseError(res, err);
     }
