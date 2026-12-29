@@ -35,6 +35,9 @@ import {
   authenticateSupabaseToken,
   createSupabaseMessage,
   createSupabaseBanjarMessage,
+  getSupabaseProjectSpec,
+  saveSupabaseProjectSpec,
+  approveSupabaseProjectSpec,
   createSupabaseProject,
   enqueueSupabaseBuild,
   listSupabaseMessages,
@@ -1474,6 +1477,99 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
         platform: platform as PlatformType,
       });
       return res.status(201).json(mapSupabaseProject(project));
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.get('/api/v2/projects/:projectId/spec', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    try {
+      await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      if (!projects.some((project) => project.id === req.params.projectId)) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      const spec = await getSupabaseProjectSpec(req.params.projectId);
+      return res.json(spec);
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.post('/api/v2/projects/:projectId/spec', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    const rawAnswers = req.body?.answers;
+    if (!rawAnswers || typeof rawAnswers !== 'object' || Array.isArray(rawAnswers)) {
+      return res.status(400).json({ error: 'Consultation answers must be an object' });
+    }
+    const answerEntries = Object.entries(rawAnswers as Record<string, unknown>);
+    if (answerEntries.length > 30 || answerEntries.some(([key, value]) =>
+      !key.trim() || key.length > 100 || typeof value !== 'string' || value.length > 1000
+    )) {
+      return res.status(400).json({ error: 'Consultation answers exceed the allowed limits' });
+    }
+    const answers = Object.fromEntries(answerEntries) as Record<string, string>;
+    try {
+      const identity = await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      const project = projects.find((item) => item.id === req.params.projectId);
+      if (!project) return res.status(404).json({ error: 'Project not found' });
+      if (!process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()) {
+        throw new SupabaseGatewayError(503, 'BANJAR PRD persistence is not configured on the server');
+      }
+      const spec = await BanjarAgent.generateSpec(
+        `${project.title}: ${project.description}`,
+        project.platform,
+        answers,
+      );
+      const saved = await saveSupabaseProjectSpec({
+        projectId: project.id,
+        userId: identity.id,
+        answers,
+        spec: spec as unknown as Record<string, unknown>,
+      });
+      const summary = [
+        'وثيقة PRD جاهزة للمراجعة. لم يبدأ البناء بعد.',
+        `اسم المشروع: ${spec.appName}`,
+        `الملخص: ${spec.summary}`,
+        `المميزات: ${spec.features.join('، ')}`,
+        `المعمارية: ${spec.architecture}`,
+        `الشاشات: ${spec.uiScreens.join('، ')}`,
+        `الاعتماد: ${spec.generationOrigin === 'fallback' ? 'قالب احتياطي معلن' : 'مولّد AI'}`,
+      ].join('\\n\\n');
+      const message = await createSupabaseBanjarMessage(project.id, summary, {
+        type: 'PRD_READY',
+        generationOrigin: spec.generationOrigin || 'unknown',
+        generationModel: spec.generationModel || 'unknown',
+      });
+      return res.status(201).json({ spec: saved, message: mapSupabaseMessage(message) });
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.post('/api/v2/projects/:projectId/spec/approve', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    try {
+      await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      if (!projects.some((project) => project.id === req.params.projectId)) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      if (!process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()) {
+        throw new SupabaseGatewayError(503, 'BANJAR approval persistence is not configured on the server');
+      }
+      const approved = await approveSupabaseProjectSpec(req.params.projectId);
+      const message = await createSupabaseBanjarMessage(
+        req.params.projectId,
+        'تم اعتماد وثيقة PRD. أصبح المشروع مؤهلاً لإرسال ملفات المصدر إلى عامل البناء؛ لم يبدأ البناء تلقائياً.',
+        { type: 'PRD_APPROVED', approvedAt: approved.approved_at },
+      );
+      return res.json({ spec: approved, message: mapSupabaseMessage(message) });
     } catch (err) {
       return sendSupabaseError(res, err);
     }
