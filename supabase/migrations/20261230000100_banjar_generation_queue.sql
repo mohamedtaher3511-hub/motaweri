@@ -287,6 +287,8 @@ set search_path = public
 as $
 declare
   task_row public.motaweri_generation_tasks;
+  target public.motaweri_projects;
+  existing_build_status text;
   new_job_id text;
   result_job_id text;
 begin
@@ -302,8 +304,17 @@ begin
     or task_row.source_sha256 is null then
     raise exception 'Verified BANJAR source is not ready' using errcode = '55000';
   end if;
-  if task_row.build_job_id is not null then
-    return task_row.build_job_id;
+  select * into target
+  from public.motaweri_projects
+  where id = task_row.project_id
+  for update;
+  if not found or target.owner_id <> task_row.user_id
+    or target.platform <> task_row.payload->>'platform' then
+    raise exception 'Project ownership or platform changed before build handoff' using errcode = 'P0002';
+  end if;
+  if target.assigned_to_role = 'VIP_CLIENT'
+    and coalesce(target.quote->>'approved', 'false') <> 'true' then
+    raise exception 'VIP quote approval is required before build handoff' using errcode = '42501';
   end if;
   if not exists (
     select 1 from public.motaweri_project_specs s
@@ -312,6 +323,15 @@ begin
       and s.status = 'APPROVED'
   ) then
     raise exception 'Approved BANJAR PRD is required' using errcode = '55000';
+  end if;
+
+  if task_row.build_job_id is not null then
+    select status into existing_build_status
+    from public.motaweri_jobs where id = task_row.build_job_id;
+    if existing_build_status is not null
+      and existing_build_status not in ('FAILED','CANCELLED') then
+      return task_row.build_job_id;
+    end if;
   end if;
 
   new_job_id := gen_random_uuid()::text;
