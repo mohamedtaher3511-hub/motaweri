@@ -718,6 +718,9 @@ async function main() {
 
   let lastHeartbeat = 0;
   let effectiveHeartbeatMs = config.heartbeatIntervalMs;
+  const exitWhenIdle = process.env.MOTAWERI_WORKER_EXIT_WHEN_IDLE === 'true';
+  const idlePollLimit = Math.max(1, Math.min(20, Number(process.env.MOTAWERI_WORKER_IDLE_POLLS) || 3));
+  let idlePolls = 0;
   while (!shuttingDown) {
     const now = Date.now();
     if (now - lastHeartbeat >= effectiveHeartbeatMs) {
@@ -734,6 +737,10 @@ async function main() {
     }
 
     if (!capabilities.dockerAvailable || capabilities.supportedPlatforms.length === 0) {
+      if (exitWhenIdle && ++idlePolls >= idlePollLimit) {
+        console.log('[MOTAWERI Worker] No usable Docker capabilities; exiting idle worker run.');
+        break;
+      }
       await new Promise((r) => setTimeout(r, config.pollIntervalMs));
       continue;
     }
@@ -741,9 +748,14 @@ async function main() {
     try {
       const claimed = await client.claimJob(capabilities);
       if (claimed) {
+        idlePolls = 0;
         console.log(`[MOTAWERI Worker] Claimed job ${claimed.jobId} (${claimed.platform}, lease=${claimed.lease.leaseId})`);
         await processJob(config, client, claimed, shutdownController.signal);
         continue;
+      }
+      if (exitWhenIdle && ++idlePolls >= idlePollLimit) {
+        console.log('[MOTAWERI Worker] Queue is idle; exiting worker run.');
+        break;
       }
     } catch (err: any) {
       console.error('[MOTAWERI Worker] Poll/claim error:', redactSecrets(err?.message || String(err)));
