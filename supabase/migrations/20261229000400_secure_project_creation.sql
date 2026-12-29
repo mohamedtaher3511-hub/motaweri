@@ -48,11 +48,9 @@ begin
 
   new_project_id := 'proj_' || replace(gen_random_uuid()::text, '-', '');
   if caller_role = 'VIP_CLIENT' then
-    project_quote := jsonb_build_object(
-      'amountUsd', case when p_platform = 'ANDROID' then 150 else 80 end,
-      'approved', false,
-      'featuresSummary', 'Custom development; owner approval required'
-    );
+    -- VIP pricing is project-specific and must be quoted by the owner after
+    -- consultation; never present a fabricated fixed price at project creation.
+    project_quote := null;
   else
     project_quote := jsonb_build_object(
       'amountUsd', 0,
