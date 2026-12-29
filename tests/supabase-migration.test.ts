@@ -281,9 +281,10 @@ check("Supabase workspace displays VIP quote and exposes owner issue/client appr
   && supabaseUi.includes("الموافقة على عرض السعر")
   && supabaseUi.includes("إرسال عرض السعر للعميل"));
 
-check("VIP build creation is blocked until the project owner approves the quote at both API and Edge Function layers",
-  serverApp.includes("Owner-issued VIP quote approval is required before source generation")
-  && enqueue.includes("assigned_to_role, quote")
+check("VIP source generation requires explicit owner quote approval before queueing",
+  serverApp.includes("/functions/v1/enqueue-generation")
+  && banjarGeneration.includes("target.assigned_to_role = 'VIP_CLIENT'")
+  && banjarGeneration.includes("coalesce(target.quote->>'approved', 'false') <> 'true'")
   && enqueue.includes("project.quote.approved !== true")
   && enqueue.includes("Owner-issued VIP quote approval is required before a build can be queued"));
 process.stdout.write("Supabase migration and API checks completed.\n");
