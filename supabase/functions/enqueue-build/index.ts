@@ -121,24 +121,36 @@ Deno.serve(async (req: Request) => {
   const githubToken = Deno.env.get("MOTAWERI_GITHUB_TOKEN") || "";
   const githubRepository = Deno.env.get("MOTAWERI_GITHUB_REPOSITORY") || "";
   let workerDispatched = false;
+  let workerDispatchStatus = 0;
   if (githubToken && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(githubRepository)) {
-    try {
-      const dispatchResponse = await fetch(`https://api.github.com/repos/${githubRepository}/dispatches`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${githubToken}`,
-          Accept: "application/vnd.github+json",
-          "X-GitHub-Api-Version": "2022-11-28",
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          event_type: "motaweri-build-queued",
-          client_payload: { jobId },
-        }),
-      });
-      workerDispatched = dispatchResponse.status === 204;
-    } catch {
-      workerDispatched = false;
+    // Retry transient GitHub API failures. The durable job remains queued even
+    // when dispatch cannot be confirmed, so a later manual/automated run can claim it.
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const dispatchResponse = await fetch(`https://api.github.com/repos/${githubRepository}/dispatches`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${githubToken}`,
+            Accept: "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            event_type: "motaweri-build-queued",
+            client_payload: { jobId },
+          }),
+        });
+        workerDispatchStatus = dispatchResponse.status;
+        if (dispatchResponse.status === 204) {
+          workerDispatched = true;
+          break;
+        }
+        // Do not retry permanent authorization/configuration errors.
+        if (dispatchResponse.status !== 429 && dispatchResponse.status < 500) break;
+      } catch {
+        workerDispatchStatus = 0;
+      }
+      if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
     }
   }
 
@@ -146,6 +158,7 @@ Deno.serve(async (req: Request) => {
     jobId,
     status: "BUILD_QUEUED",
     workerDispatched,
+    workerDispatchStatus,
     message: workerDispatched
       ? "Build queued and background worker workflow dispatched."
       : "Build queued, but worker dispatch is not configured or unavailable.",
