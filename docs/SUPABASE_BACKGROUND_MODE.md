@@ -50,6 +50,26 @@ The queue survives app closure and network disconnection because its state is in
 
 The hosted worker runs until the durable queue is idle or the GitHub Actions job reaches its six-hour limit. It can continue after the MOTAWERI app closes or the user's device disconnects, but it is not an always-on machine. Availability and cost depend on the repository's GitHub Actions quota and runner eligibility; no paid cloud host is required by this workflow, but usage beyond included limits is not guaranteed to be free.
 
+## One-command deployment bootstrap
+
+The repository includes `scripts/deploy-supabase.sh` to apply the committed migrations, deploy both Edge Functions, and configure the required Supabase/GitHub secrets. Run it from the repository root on a trusted computer after creating a Supabase project and authenticating the GitHub CLI:
+
+```sh
+export SUPABASE_ACCESS_TOKEN='...'
+export SUPABASE_PROJECT_REF='...'
+export SUPABASE_URL='https://YOUR_PROJECT_REF.supabase.co'
+export SUPABASE_ANON_KEY='...'
+export SUPABASE_SERVICE_ROLE_KEY='...'
+export MOTAWERI_GITHUB_TOKEN='...'
+export MOTAWERI_ALLOWED_ORIGIN='https://YOUR-MOTAWERI-FRONTEND.example'
+gh auth login
+bash scripts/deploy-supabase.sh
+```
+
+The GitHub token must have repository **Contents: write** permission for `repository_dispatch`. The Supabase access token is for the CLI; the database password may be requested interactively by `supabase link`/ `supabase db push`. The script checks that the project URL matches the project ref, does not print secret values, and does not commit them. Review the target project and origin before running: this applies all pending committed migrations to that Supabase project.
+
+After deployment, manually run the **MOTAWERI Supabase Build Worker** workflow once from GitHub Actions to verify that the runner can start and read the configured secrets. This bootstrap does not migrate legacy accounts or prove a complete client build; perform the live RLS, PRD, queue, and artifact tests listed below before launch.
+
 ## Required integration work before launch
 
 - Migrate identity first: the current Express app uses custom `UserAccount` IDs and `SESSION_SECRET` tokens, while Supabase tables require `auth.users` UUIDs and Supabase JWTs. Define and test an explicit account-link/migration path before routing existing users to Supabase; do not silently create duplicate accounts or reset owner/VIP roles.
