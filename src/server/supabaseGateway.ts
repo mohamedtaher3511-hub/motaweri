@@ -138,6 +138,22 @@ export async function listSupabaseMessages(token: string, projectId: string): Pr
   return requestJson(url, anonKey, token, `/rest/v1/motaweri_messages?${query.toString()}`);
 }
 
+export async function enqueueSupabaseBuild(
+  token: string,
+  input: {
+    projectId: string;
+    platform: "ANDROID" | "WEBSITE";
+    sourceArchivePath: string;
+    sourceSha256: string;
+  },
+): Promise<{ jobId: string; status: string; message: string }> {
+  const { url, anonKey } = getConfig();
+  return requestJson(
+    url, anonKey, token, "/functions/v1/enqueue-build",
+    { method: "POST", body: JSON.stringify(input) },
+  );
+}
+
 export async function createSupabaseMessage(
   token: string,
   identity: SupabaseIdentity,
