@@ -299,7 +299,7 @@ export const SupabaseWorkspace: React.FC = () => {
       }>(`/api/v2/projects/${encodeURIComponent(selected.id)}/spec/approve`, { method: 'POST' });
       setProjectSpec(result.spec);
       setMessages((items) => [...items, result.message]);
-      setNotice('تم اعتماد PRD. الخطوة التالية رفع ملفات المصدر قبل إرسال مهمة البناء.');
+      setNotice('تم اعتماد PRD. يمكنك الآن إرسال طلب توليد BANJAR إلى الطابور الخلفي.');
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'تعذر اعتماد PRD'); }
     finally { setBusy(false); }
   };
@@ -309,12 +309,13 @@ export const SupabaseWorkspace: React.FC = () => {
     setBusy(true); setError(''); setBuildStatus('');
     try {
       const result = await api<{
-        job: { jobId: string; status: string; message: string };
-        source: { sha256: string; fileCount: number };
-        generation: { origin: string; model: string; fallbackUsed: boolean };
+        taskId: string;
+        status: string;
+        workerDispatched: boolean;
+        message: string;
       }>(`/api/v2/projects/${encodeURIComponent(selected.id)}/source/build`, { method: 'POST' });
-      setBuildStatus(`المهمة ${result.job.jobId} · ${result.job.status} · ${result.source.fileCount} ملف مصدر`);
-      setNotice(result.job.message);
+      setBuildStatus(`مهمة BANJAR ${result.taskId} · ${result.status}`);
+      setNotice(result.message);
       await loadWorkspace();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'تعذر بدء البناء');
