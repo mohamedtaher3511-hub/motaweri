@@ -201,4 +201,16 @@ check("Supabase workspace supports PRD review and explicit approval",
   && supabaseUi.includes("اعتماد وثيقة PRD")
   && supabaseUi.includes("projectSpec.status === 'APPROVED'"));
 
+
+check("approved PRD source generation packages files, uploads privately, and enqueues with SHA-256",
+  serverApp.includes("BanjarAgent.generateFiles")
+  && serverApp.includes("createSourceTarGzip")
+  && serverApp.includes("/storage/v1/object/motaweri-private/")
+  && serverApp.includes("crypto.createHash('sha256')")
+  && serverApp.includes("enqueueSupabaseBuild"));
+check("frontend exposes source generation only after PRD approval",
+  supabaseUi.includes("/source/build")
+  && supabaseUi.includes("توليد ملفات المشروع وبدء البناء")
+  && supabaseUi.includes("projectSpec?.status !== 'APPROVED'"));
+
 process.stdout.write("Supabase migration and API checks completed.\n");
