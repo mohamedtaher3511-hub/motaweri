@@ -183,3 +183,45 @@ export async function createSupabaseMessage(
   if (!rows?.[0]) throw new SupabaseGatewayError(502, "Message creation returned no message");
   return rows[0];
 }
+
+
+/**
+ * Server-only BANJAR message writer. The service-role key is never returned
+ * to the browser and is used only after the caller's Supabase JWT and project
+ * ownership have been verified by the API route.
+ */
+export async function createSupabaseBanjarMessage(
+  projectId: string,
+  body: string,
+  metadata: Record<string, unknown>,
+): Promise<SupabaseMessageRow> {
+  const url = process.env.SUPABASE_URL?.trim().replace(/\\/+$/, "");
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (!url || !serviceKey) {
+    throw new SupabaseGatewayError(503, "BANJAR server persistence is not configured (SUPABASE_SERVICE_ROLE_KEY required)");
+  }
+  const response = await fetch(`${url}/rest/v1/motaweri_messages?select=*`, {
+    method: "POST",
+    headers: {
+      apikey: serviceKey,
+      Authorization: `Bearer ${serviceKey}`,
+      "Content-Type": "application/json",
+      Prefer: "return=representation",
+    },
+    body: JSON.stringify({
+      id: `msg_${crypto.randomUUID()}`,
+      project_id: projectId,
+      sender: "BANJAR",
+      body,
+      metadata,
+    }),
+  });
+  const raw = await response.text();
+  let rows: SupabaseMessageRow[] = [];
+  try { rows = raw ? JSON.parse(raw) as SupabaseMessageRow[] : []; } catch { rows = []; }
+  if (!response.ok) {
+    throw new SupabaseGatewayError(response.status, "Could not persist BANJAR response");
+  }
+  if (!rows[0]) throw new SupabaseGatewayError(502, "BANJAR response was not returned by Supabase");
+  return rows[0];
+}
