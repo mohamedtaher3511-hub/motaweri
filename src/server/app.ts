@@ -31,6 +31,17 @@ import {
   WorkerCapabilities,
   WorkerRecord,
 } from './types.ts';
+import {
+  authenticateSupabaseToken,
+  createSupabaseMessage,
+  createSupabaseProject,
+  listSupabaseMessages,
+  listSupabaseProjects,
+  SupabaseGatewayError,
+  SupabaseIdentity,
+  SupabaseMessageRow,
+  SupabaseProjectRow,
+} from './supabaseGateway.ts';
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const SESSION_SIGNING_KEY = resolveRequiredSigningKey('SESSION_SECRET', 'session-token');
@@ -1366,6 +1377,130 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
     const authUser = resolveAuthorizedUser(req, res);
     if (!authUser) return;
     res.json(appStore.quotas);
+  });
+
+  // Supabase JWT API (v2). This runs alongside the legacy session API while
+  // account linking and the frontend auth migration are completed.
+  function getSupabaseBearer(req: express.Request, res: express.Response): string | null {
+    const header = req.header('authorization') || '';
+    if (!header.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Supabase Bearer token is required' });
+      return null;
+    }
+    return header.slice(7).trim();
+  }
+
+  function sendSupabaseError(res: express.Response, err: unknown) {
+    if (err instanceof SupabaseGatewayError) {
+      return res.status(err.status).json({ error: err.message });
+    }
+    return res.status(502).json({ error: 'Supabase service request failed' });
+  }
+
+  function mapSupabaseProject(row: SupabaseProjectRow): Project {
+    return {
+      id: row.id,
+      title: row.title,
+      description: row.description,
+      platform: row.platform,
+      ownerId: row.owner_id,
+      assignedToRole: row.assigned_to_role,
+      currentJobId: row.current_job_id || undefined,
+      quote: row.quote || undefined,
+      versions: (row.versions || []) as Project['versions'],
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  function mapSupabaseMessage(row: SupabaseMessageRow): ChatMessage {
+    return {
+      id: row.id,
+      projectId: row.project_id,
+      sender: row.sender,
+      text: row.body,
+      timestamp: row.created_at,
+      metadata: row.metadata as ChatMessage['metadata'],
+    };
+  }
+
+  app.get('/api/v2/me', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    try {
+      const identity = await authenticateSupabaseToken(token);
+      return res.json(identity);
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.get('/api/v2/projects', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    try {
+      await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      return res.json(projects.map(mapSupabaseProject));
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.post('/api/v2/projects', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+    const platform = req.body?.platform;
+    if (!title || !description || !['ANDROID', 'WEBSITE'].includes(String(platform))) {
+      return res.status(400).json({ error: 'title, description, and a supported platform are required' });
+    }
+    try {
+      await authenticateSupabaseToken(token);
+      const project = await createSupabaseProject(token, {
+        title,
+        description,
+        platform: platform as PlatformType,
+      });
+      return res.status(201).json(mapSupabaseProject(project));
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.get('/api/v2/projects/:projectId/messages', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    try {
+      await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      if (!projects.some((project) => project.id === req.params.projectId)) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      const messages = await listSupabaseMessages(token, req.params.projectId);
+      return res.json(messages.map(mapSupabaseMessage));
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.post('/api/v2/projects/:projectId/messages', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    const body = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    if (!body) return res.status(400).json({ error: 'Message text is required' });
+    try {
+      const identity = await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      if (!projects.some((project) => project.id === req.params.projectId)) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      const message = await createSupabaseMessage(token, identity, req.params.projectId, body);
+      return res.status(201).json(mapSupabaseMessage(message));
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
   });
 
   // Projects Management
