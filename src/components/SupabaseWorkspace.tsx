@@ -27,6 +27,28 @@ interface ProjectJobStatus {
 
 const SESSION_KEY = 'motaweri.supabase.session.v1';
 
+function workspaceEndpoint(view: string, projectId?: string): string {
+  const query = new URLSearchParams({ view });
+  if (projectId) query.set('projectId', projectId);
+  return `/functions/v1/workspace-read?${query.toString()}`;
+}
+function mapProject(row: any): Project {
+  return {
+    id: row.id, title: row.title, description: row.description || '',
+    platform: row.platform, ownerId: row.owner_id,
+    assignedToRole: row.assigned_to_role, currentJobId: row.current_job_id || undefined,
+    quote: row.quote || undefined, versions: row.versions || [],
+    createdAt: row.created_at, updatedAt: row.updated_at,
+  };
+}
+function mapMessage(row: any): ChatMessage {
+  return {
+    id: row.id, projectId: row.project_id, sender: row.sender,
+    text: row.body, timestamp: row.created_at, metadata: row.metadata || {},
+  };
+}
+
+
 async function readJson<T>(response: Response): Promise<T> {
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(typeof data.error === 'string' ? data.error : 'تعذر إكمال الطلب');
@@ -85,12 +107,13 @@ export const SupabaseWorkspace: React.FC = () => {
   const loadWorkspace = useCallback(async () => {
     if (!session) return;
     const [me, rows] = await Promise.all([
-      api<Identity>('/api/v2/me'),
-      api<Project[]>('/api/v2/projects'),
+      api<Identity>(workspaceEndpoint('identity')),
+      api<any[]>(workspaceEndpoint('projects')),
     ]);
     setIdentity(me);
-    setProjects(rows);
-    setSelected((current) => rows.find((item) => item.id === current?.id) || rows[0] || null);
+    const mapped = rows.map(mapProject);
+    setProjects(mapped);
+    setSelected((current) => mapped.find((item) => item.id === current?.id) || mapped[0] || null);
   }, [api, session]);
 
   useEffect(() => {
@@ -119,7 +142,7 @@ export const SupabaseWorkspace: React.FC = () => {
       spec: ProjectSpec;
       status: 'PRD_READY' | 'APPROVED';
       approved_at: string | null;
-    } | null>(`/api/v2/projects/${encodeURIComponent(selected.id)}/spec`)
+    } | null>(workspaceEndpoint('spec', selected.id))
       .then((row) => { if (active) setProjectSpec(row ? {
         spec: row.spec, status: row.status, approved_at: row.approved_at,
       } : null); })
@@ -133,7 +156,7 @@ export const SupabaseWorkspace: React.FC = () => {
     const loadArtifacts = async () => {
       try {
         const rows = await api<ProjectArtifact[]>(
-          `/api/v2/projects/${encodeURIComponent(selected.id)}/artifacts`,
+          workspaceEndpoint('artifacts', selected.id),
         );
         if (active) setArtifacts(rows);
       } catch (reason) {
@@ -151,7 +174,7 @@ export const SupabaseWorkspace: React.FC = () => {
     const loadJobs = async () => {
       try {
         const rows = await api<ProjectJobStatus[]>(
-          `/api/v2/projects/${encodeURIComponent(selected.id)}/jobs`,
+          workspaceEndpoint('jobs', selected.id),
         );
         if (active) setJobs(rows);
       } catch (reason) {
@@ -168,8 +191,8 @@ export const SupabaseWorkspace: React.FC = () => {
     let active = true;
     const load = async () => {
       try {
-        const rows = await api<ChatMessage[]>(`/api/v2/projects/${encodeURIComponent(selected.id)}/messages`);
-        if (active) setMessages(rows);
+        const rows = await api<ChatMessage[]>(workspaceEndpoint('messages', selected.id));
+        if (active) setMessages(rows.map(mapMessage));
       } catch (reason) {
         if (active) setError(reason instanceof Error ? reason.message : 'تعذر تحميل المحادثة');
       }
