@@ -156,10 +156,11 @@ check("enqueue validates bearer identity, ownership, digest, and scoped storage 
   && enqueue.includes("project.owner_id !== authData.user.id")
   && enqueue.includes("^[a-f0-9]{64}$")
   && enqueue.includes("expectedPrefix"));
-const authConfigRoute = serverApp.split("app.get('/api/v2/auth/config'")[1]?.split("});")[0] || "";
-check("Supabase auth config exposes only the public anon key and never service credentials",
-  authConfigRoute.includes("SUPABASE_ANON_KEY")
-  && !authConfigRoute.includes("SUPABASE_SERVICE_ROLE_KEY"));
+check("Supabase workspace loads public auth config from Edge Function for static hosting",
+  supabaseUi.includes("fetch(workspaceEndpoint('config'))")
+  && workspaceRead.includes('view === "config"')
+  && workspaceRead.includes("anonKey")
+  && !workspaceRead.includes("SERVICE_ROLE_KEY"));
 check("frontend uses Supabase password auth and does not auto-select demo users",
   supabaseUi.includes("/auth/v1/token?grant_type=password")
   && supabaseUi.includes("/auth/v1/signup")
