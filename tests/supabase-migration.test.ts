@@ -166,11 +166,14 @@ check("Supabase workspace uses authenticated v2 project and message APIs",
   && supabaseUi.includes("/api/v2/projects")
   && supabaseUi.includes("/messages")
   && supabaseUi.includes("Authorization: `Bearer ${session.access_token}`"));
-check("enqueue dispatches a GitHub worker without losing the durable job on dispatch failure",
+check("enqueue dispatches a GitHub worker and retries transient API failures without losing the durable job",
   enqueue.includes("MOTAWERI_GITHUB_TOKEN")
   && enqueue.includes("MOTAWERI_GITHUB_REPOSITORY")
   && enqueue.includes("motaweri-build-queued")
-  && enqueue.includes("workerDispatched"));
+  && enqueue.includes("workerDispatched")
+  && enqueue.includes("attempt < 3")
+  && enqueue.includes("dispatchResponse.status !== 429 && dispatchResponse.status < 500")
+  && enqueue.includes("workerDispatchStatus"));
 check("one-shot GitHub worker workflow uses Supabase secrets and the existing Docker stack",
   workerWorkflow.includes("repository_dispatch:")
   && workerWorkflow.includes("SUPABASE_SERVICE_ROLE_KEY")
