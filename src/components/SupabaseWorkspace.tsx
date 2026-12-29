@@ -1,0 +1,208 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { Bot, LogOut, Plus, Send, Globe, Smartphone, RefreshCw, LockKeyhole } from 'lucide-react';
+import type { UserAccount, Project, ChatMessage, PlatformType } from '../types.ts';
+
+interface PublicAuthConfig { enabled: boolean; url?: string; anonKey?: string }
+interface Session { access_token: string; refresh_token?: string; user: { id: string; email?: string; user_metadata?: { name?: string } } }
+interface Identity extends UserAccount { email: string }
+
+const SESSION_KEY = 'motaweri.supabase.session.v1';
+
+async function readJson<T>(response: Response): Promise<T> {
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(typeof data.error === 'string' ? data.error : 'تعذر إكمال الطلب');
+  return data as T;
+}
+
+export const SupabaseWorkspace: React.FC = () => {
+  const [config, setConfig] = useState<PublicAuthConfig | null>(null);
+  const [session, setSession] = useState<Session | null>(null);
+  const [identity, setIdentity] = useState<Identity | null>(null);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [selected, setSelected] = useState<Project | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [displayName, setDisplayName] = useState('');
+  const [isSignup, setIsSignup] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [newTitle, setNewTitle] = useState('');
+  const [newDescription, setNewDescription] = useState('');
+  const [newPlatform, setNewPlatform] = useState<PlatformType>('ANDROID');
+  const [messageText, setMessageText] = useState('');
+
+  const api = useCallback(async <T,>(route: string, init: RequestInit = {}): Promise<T> => {
+    if (!session?.access_token) throw new Error('سجّل الدخول أولاً');
+    const response = await fetch(route, {
+      ...init,
+      headers: {
+        Authorization: `Bearer ${session.access_token}`,
+        ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(init.headers || {}),
+      },
+    });
+    if (response.status === 401) {
+      localStorage.removeItem(SESSION_KEY);
+      setSession(null);
+      setIdentity(null);
+      throw new Error('انتهت الجلسة؛ سجّل الدخول مرة أخرى');
+    }
+    return readJson<T>(response);
+  }, [session]);
+
+  const loadWorkspace = useCallback(async () => {
+    if (!session) return;
+    const [me, rows] = await Promise.all([
+      api<Identity>('/api/v2/me'),
+      api<Project[]>('/api/v2/projects'),
+    ]);
+    setIdentity(me);
+    setProjects(rows);
+    setSelected((current) => rows.find((item) => item.id === current?.id) || rows[0] || null);
+  }, [api, session]);
+
+  useEffect(() => {
+    let active = true;
+    void fetch('/api/v2/auth/config')
+      .then((response) => readJson<PublicAuthConfig>(response))
+      .then((value) => { if (active) setConfig(value); })
+      .catch((reason) => { if (active) setError(reason instanceof Error ? reason.message : 'تعذر تحميل إعدادات الدخول'); });
+    const stored = localStorage.getItem(SESSION_KEY);
+    if (stored) {
+      try { setSession(JSON.parse(stored) as Session); } catch { localStorage.removeItem(SESSION_KEY); }
+    }
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!session) return;
+    void loadWorkspace().catch((reason) => setError(reason instanceof Error ? reason.message : 'تعذر تحميل المشاريع'));
+  }, [session?.access_token, loadWorkspace]);
+
+  useEffect(() => {
+    if (!session || !selected) { setMessages([]); return; }
+    let active = true;
+    const load = async () => {
+      try {
+        const rows = await api<ChatMessage[]>(`/api/v2/projects/${encodeURIComponent(selected.id)}/messages`);
+        if (active) setMessages(rows);
+      } catch (reason) {
+        if (active) setError(reason instanceof Error ? reason.message : 'تعذر تحميل المحادثة');
+      }
+    };
+    void load();
+    const interval = window.setInterval(() => void load(), 5000);
+    return () => { active = false; window.clearInterval(interval); };
+  }, [api, selected?.id, session?.access_token]);
+
+  const authenticate = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!config?.url || !config.anonKey) return;
+    setBusy(true); setError(''); setNotice('');
+    try {
+      const endpoint = isSignup ? '/auth/v1/signup' : '/auth/v1/token?grant_type=password';
+      const response = await fetch(`${config.url}${endpoint}`, {
+        method: 'POST',
+        headers: { apikey: config.anonKey, 'Content-Type': 'application/json' },
+        body: JSON.stringify(isSignup
+          ? { email: email.trim(), password, data: { name: displayName.trim() } }
+          : { email: email.trim(), password }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.msg || result.message || result.error_description || 'بيانات الدخول غير صحيحة');
+      if (!result.access_token) {
+        setNotice('تم إنشاء الحساب. افحص بريدك لتأكيده، ثم سجّل الدخول.');
+        setIsSignup(false);
+      } else {
+        const next = result as Session;
+        localStorage.setItem(SESSION_KEY, JSON.stringify(next));
+        setSession(next);
+        setPassword('');
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'فشل تسجيل الدخول');
+    } finally { setBusy(false); }
+  };
+
+  const createProject = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setBusy(true); setError('');
+    try {
+      const created = await api<Project>('/api/v2/projects', {
+        method: 'POST',
+        body: JSON.stringify({ title: newTitle, description: newDescription, platform: newPlatform }),
+      });
+      setProjects((items) => [created, ...items]);
+      setSelected(created);
+      setNewTitle(''); setNewDescription('');
+      setNotice('تم حفظ المشروع في قاعدة البيانات.');
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'تعذر إنشاء المشروع'); }
+    finally { setBusy(false); }
+  };
+
+  const sendMessage = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!selected || !messageText.trim()) return;
+    setBusy(true); setError('');
+    try {
+      const created = await api<ChatMessage>(`/api/v2/projects/${encodeURIComponent(selected.id)}/messages`, {
+        method: 'POST', body: JSON.stringify({ text: messageText.trim() }),
+      });
+      setMessages((items) => [...items, created]);
+      setMessageText('');
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'تعذر إرسال الرسالة'); }
+    finally { setBusy(false); }
+  };
+
+  const signOut = () => {
+    localStorage.removeItem(SESSION_KEY);
+    setSession(null); setIdentity(null); setProjects([]); setSelected(null); setMessages([]);
+    setNotice('تم تسجيل الخروج من هذا الجهاز.');
+  };
+
+  if (!config) return <div className="min-h-screen bg-slate-950 text-slate-200 grid place-items-center" dir="rtl">جارٍ التحقق من إعدادات منصة مُطوّري...</div>;
+  if (!config.enabled || !config.url || !config.anonKey) return <div className="min-h-screen bg-slate-950 text-slate-100 grid place-items-center p-6" dir="rtl"><div className="max-w-lg text-center"><Bot className="mx-auto mb-4 text-amber-400" size={42}/><h1 className="text-2xl font-bold">إعداد Supabase غير مكتمل</h1><p className="mt-3 text-slate-400">أضف SUPABASE_URL وSUPABASE_ANON_KEY إلى إعدادات خادم MOTAWERI، ثم أعد تشغيله. لم يتم تعطيل النظام القديم.</p>{error && <p className="mt-3 text-rose-300">{error}</p>}</div></div>;
+
+  if (!session || !identity) return (
+    <main className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4" dir="rtl">
+      <form onSubmit={authenticate} className="w-full max-w-md rounded-3xl border border-slate-800 bg-slate-900 p-7 shadow-2xl">
+        <div className="flex items-center gap-3 mb-6"><div className="rounded-xl bg-amber-500 p-3 text-slate-950"><Bot size={28}/></div><div><h1 className="text-2xl font-black">مُطوّري | MOTAWERI</h1><p className="text-sm text-slate-400">تسجيل دخول آمن عبر Supabase</p></div></div>
+        <div className="flex gap-2 mb-5"><button type="button" onClick={() => setIsSignup(false)} className={`flex-1 rounded-xl p-2 ${!isSignup ? 'bg-amber-500 text-slate-950 font-bold' : 'bg-slate-800'}`}>دخول</button><button type="button" onClick={() => setIsSignup(true)} className={`flex-1 rounded-xl p-2 ${isSignup ? 'bg-amber-500 text-slate-950 font-bold' : 'bg-slate-800'}`}>إنشاء حساب</button></div>
+        {isSignup && <label className="block text-sm mb-3">الاسم<input required value={displayName} onChange={(e) => setDisplayName(e.target.value)} className="mt-1 w-full rounded-xl bg-slate-950 border border-slate-700 p-3" maxLength={80}/></label>}
+        <label className="block text-sm mb-3">البريد الإلكتروني<input required type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} className="mt-1 w-full rounded-xl bg-slate-950 border border-slate-700 p-3"/></label>
+        <label className="block text-sm mb-5">كلمة المرور<input required type="password" minLength={8} autoComplete={isSignup ? 'new-password' : 'current-password'} value={password} onChange={(e) => setPassword(e.target.value)} className="mt-1 w-full rounded-xl bg-slate-950 border border-slate-700 p-3"/></label>
+        {error && <p className="mb-3 rounded-lg bg-rose-950/50 p-3 text-sm text-rose-300">{error}</p>}{notice && <p className="mb-3 rounded-lg bg-emerald-950/50 p-3 text-sm text-emerald-300">{notice}</p>}
+        <button disabled={busy} className="w-full rounded-xl bg-amber-500 p-3 font-bold text-slate-950 disabled:opacity-50">{busy ? 'جارٍ التنفيذ...' : isSignup ? 'إنشاء حساب عميل' : 'تسجيل الدخول'}</button>
+        <p className="mt-4 flex items-center justify-center gap-2 text-xs text-slate-500"><LockKeyhole size={14}/> صلاحية العميل لا يمكن تغييرها من شاشة التسجيل.</p>
+      </form>
+    </main>
+  );
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100" dir="rtl">
+      <header className="sticky top-0 z-20 flex items-center justify-between border-b border-slate-800 bg-slate-950/95 px-4 py-3">
+        <div className="flex items-center gap-3"><Bot className="text-amber-400" size={30}/><div><b className="font-black">مُطوّري | MOTAWERI</b><p className="text-xs text-slate-400">{identity.name || identity.email} · {identity.role}</p></div></div>
+        <div className="flex gap-2"><button onClick={() => void loadWorkspace()} className="rounded-lg bg-slate-800 p-2" title="تحديث"><RefreshCw size={18}/></button><button onClick={signOut} className="flex items-center gap-2 rounded-lg bg-slate-800 px-3 py-2 text-sm"><LogOut size={16}/> خروج</button></div>
+      </header>
+      <main className="mx-auto grid max-w-6xl gap-5 p-4 md:grid-cols-[300px_1fr]">
+        <aside className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+          <h2 className="mb-3 font-bold">مشاريعي ({projects.length})</h2>
+          <div className="space-y-2">{projects.map((project) => <button key={project.id} onClick={() => setSelected(project)} className={`w-full rounded-xl border p-3 text-right ${selected?.id === project.id ? 'border-amber-500 bg-amber-500/10' : 'border-slate-800 bg-slate-950'}`}><b className="block truncate">{project.title}</b><span className="text-xs text-slate-400">{project.platform === 'ANDROID' ? 'Android' : 'Website'} · {project.currentJobId ? 'مهمة بناء مرتبطة' : 'لا توجد مهمة بناء'}</span></button>)}</div>
+          <form onSubmit={createProject} className="mt-5 border-t border-slate-800 pt-4">
+            <h3 className="mb-3 flex items-center gap-2 font-bold"><Plus size={17}/> مشروع جديد</h3>
+            <input required value={newTitle} onChange={(e) => setNewTitle(e.target.value)} placeholder="اسم المشروع" maxLength={120} className="mb-2 w-full rounded-lg border border-slate-700 bg-slate-950 p-2.5 text-sm"/>
+            <textarea required value={newDescription} onChange={(e) => setNewDescription(e.target.value)} placeholder="اشرح فكرتك ومتطلباتك" maxLength={10000} rows={4} className="mb-2 w-full rounded-lg border border-slate-700 bg-slate-950 p-2.5 text-sm"/>
+            <select value={newPlatform} onChange={(e) => setNewPlatform(e.target.value as PlatformType)} className="mb-3 w-full rounded-lg border border-slate-700 bg-slate-950 p-2.5 text-sm"><option value="ANDROID">تطبيق Android</option><option value="WEBSITE">موقع ويب</option></select>
+            <button disabled={busy} className="w-full rounded-lg bg-amber-500 p-2.5 font-bold text-slate-950 disabled:opacity-50">حفظ المشروع</button>
+          </form>
+        </aside>
+        <section className="flex min-h-[65vh] flex-col rounded-2xl border border-slate-800 bg-slate-900">
+          {selected ? <><div className="border-b border-slate-800 p-4"><h2 className="font-bold text-lg">{selected.title}</h2><p className="text-sm text-slate-400">{selected.description}</p></div><div className="flex-1 space-y-3 overflow-y-auto p-4">{messages.map((message) => <div key={message.id} className={`max-w-[85%] rounded-2xl p-3 ${message.sender === 'USER' ? 'mr-auto bg-sky-950/70' : 'ml-auto bg-slate-800'}`}><p className="mb-1 text-xs text-amber-300">{message.sender}</p><p className="whitespace-pre-wrap text-sm">{message.text}</p></div>)}{messages.length === 0 && <p className="text-center text-sm text-slate-500">ابدأ المحادثة بإرسال متطلبات مشروعك.</p>}</div><form onSubmit={sendMessage} className="flex gap-2 border-t border-slate-800 p-3"><input value={messageText} onChange={(e) => setMessageText(e.target.value)} placeholder="اكتب رسالتك..." className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-slate-950 p-3 text-sm"/><button disabled={busy || !messageText.trim()} className="rounded-xl bg-amber-500 px-4 text-slate-950 disabled:opacity-50"><Send size={18}/></button></form></> : <div className="grid flex-1 place-items-center p-8 text-center"><div><Bot className="mx-auto mb-3 text-amber-400" size={42}/><h2 className="font-bold">مرحباً بك في مُطوّري</h2><p className="mt-2 text-sm text-slate-400">أنشئ مشروعك الأول من القائمة.</p></div></div>}
+        </section>
+        {(error || notice) && <div className={`md:col-span-2 rounded-xl p-3 text-sm ${error ? 'bg-rose-950/50 text-rose-300' : 'bg-emerald-950/50 text-emerald-300'}`}>{error || notice}</div>}
+      </main>
+    </div>
+  );
+};
