@@ -2,7 +2,8 @@ import fs from 'fs';
 import path from 'path';
 import type { TestCheckResult } from '../src/server/types.ts';
 import { loadWorkerConfig, reconcileConfigWithLimits, type WorkerConfig } from './config.ts';
-import { WorkerApiClient, type ClaimedJobResponse } from './client.ts';
+import { WorkerApiClient, type ClaimedJobResponse, type WorkerApi } from './client.ts';
+import { SupabaseWorkerApiClient } from './supabaseClient.ts';
 import {
   buildDockerRunArgs,
   detectDockerCapabilities,
@@ -66,7 +67,7 @@ export class LeaseHeartbeatLoop {
   private consecutiveNetworkFailures = 0;
 
   constructor(
-    private readonly client: WorkerApiClient,
+    private readonly client: WorkerApi,
     private readonly jobId: string,
     private readonly leaseId: string,
     private readonly intervalMs: number,
@@ -117,7 +118,7 @@ export class LeaseHeartbeatLoop {
 
 async function processJob(
   config: WorkerConfig,
-  client: WorkerApiClient,
+  client: WorkerApi,
   job: ClaimedJobResponse,
   externalAbort?: AbortSignal
 ) {
@@ -247,7 +248,7 @@ async function processJob(
 
 async function runAndroidBuild(
   config: WorkerConfig,
-  client: WorkerApiClient,
+  client: WorkerApi,
   job: ClaimedJobResponse,
   baseContainerName: string,
   workspaceDir: string,
@@ -503,7 +504,7 @@ fi
 
 async function runWebsiteBuild(
   config: WorkerConfig,
-  client: WorkerApiClient,
+  client: WorkerApi,
   job: ClaimedJobResponse,
   baseContainerName: string,
   workspaceDir: string,
@@ -686,13 +687,20 @@ tar -czf /out/website-dist.tar.gz -C dist .
 
 async function main() {
   const config = loadWorkerConfig();
-  if (!config.workerToken) {
+  const backend = (process.env.MOTAWERI_WORKER_BACKEND || 'legacy').trim().toLowerCase();
+  if (backend !== 'legacy' && backend !== 'supabase') {
+    console.error('[MOTAWERI Worker] MOTAWERI_WORKER_BACKEND must be legacy or supabase.');
+    process.exit(1);
+  }
+  if (backend === 'legacy' && !config.workerToken) {
     console.error('[MOTAWERI Worker] Missing MOTAWERI_WORKER_TOKEN (or MOTAWERI_BUILD_WORKER_TOKEN). Refusing to start.');
     process.exit(1);
   }
   fs.mkdirSync(config.workDir, { recursive: true });
 
-  const client = new WorkerApiClient(config);
+  const client: WorkerApi = backend === 'supabase'
+    ? new SupabaseWorkerApiClient(config)
+    : new WorkerApiClient(config);
   console.log(`[MOTAWERI Worker] Starting "${config.workerName}" targeting ${config.serverUrl}`);
 
   let capabilities = detectDockerCapabilities(config);
