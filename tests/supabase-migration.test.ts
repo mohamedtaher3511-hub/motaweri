@@ -316,6 +316,16 @@ check("BANJAR source completion validates private user/project/task path, SHA-25
 check("BANJAR generation failures retry only within the configured attempt limit",
   banjarGeneration.includes("p_retryable and task_row.attempts < task_row.max_attempts")
   && banjarGeneration.includes("grant execute on function public.motaweri_fail_generation(uuid,text,text,boolean) to service_role"));
+check("BANJAR expired generation leases recover and exhausted attempts become terminal",
+  banjarGeneration.includes("lease_expires_at is null or lease_expires_at <= now()")
+  && banjarGeneration.includes("when attempts < max_attempts then 'GENERATION_QUEUED' else 'FAILED'"));
+check("VIP generation requires explicit boolean quote approval",
+  banjarGeneration.includes("coalesce(target.quote->>'approved', 'false') <> 'true'"));
+check("BANJAR-to-build handoff is idempotent and uses the existing atomic build queue",
+  banjarGeneration.includes("motaweri_enqueue_build_from_generation")
+  && banjarGeneration.includes("if task_row.build_job_id is not null then")
+  && banjarGeneration.includes("public.motaweri_enqueue_build("));
+
 
 check("BANJAR generation Edge Function authenticates the user and queues through the trusted RPC",
   generationEdge.includes('auth.getUser()')
