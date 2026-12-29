@@ -63,6 +63,18 @@ Deno.serve(async (req: Request) => {
   if (!project || project.owner_id !== authData.user.id) return json(404, { error: "Project not found" }, origin);
   if (project.platform !== platform) return json(400, { error: "Platform does not match the project" }, origin);
 
+  // A project cannot enter the build queue until the client has explicitly
+  // approved a persisted BANJAR PRD. This is enforced server-side, not by UI.
+  const { data: approvedSpec, error: specError } = await admin
+    .from("motaweri_project_specs")
+    .select("status")
+    .eq("project_id", projectId)
+    .maybeSingle();
+  if (specError) return json(500, { error: "Could not validate PRD approval" }, origin);
+  if (!approvedSpec || approvedSpec.status !== "APPROVED") {
+    return json(409, { error: "BANJAR PRD approval is required before a build can be queued" }, origin);
+  }
+
   // Confirm the private object exists and verify its actual bytes before queueing.
   // The worker must still re-check the digest after downloading the archive.
   const { data: sourceArchive, error: sourceArchiveError } = await admin
