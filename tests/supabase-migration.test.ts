@@ -16,6 +16,7 @@ const projectSpecs = read("supabase/migrations/20261229000900_project_specs.sql"
 const queueControls = read("supabase/migrations/20261229001000_job_pause_resume.sql");
 const banjarGeneration = read("supabase/migrations/20261230000100_banjar_generation_queue.sql");
 const generationEdge = read("supabase/functions/enqueue-generation/index.ts");
+const workspaceRead = read("supabase/functions/workspace-read/index.ts");
 const generationWorker = read("worker/generationRunner.ts");
 const generationWorkflow = read(".github/workflows/supabase-generation-worker.yml");
 const enqueue = read("supabase/functions/enqueue-build/index.ts");
@@ -349,6 +350,23 @@ check("BANJAR generation workflow requires server-only Gemini and Supabase secre
   generationWorkflow.includes("secrets.GEMINI_API_KEY")
   && generationWorkflow.includes("secrets.SUPABASE_SERVICE_ROLE_KEY")
   && generationWorkflow.includes("npx tsx worker/generationRunner.ts"));
+check("workspace read Edge Function authenticates users and exposes only RLS-scoped read views",
+  workspaceRead.includes("auth.getUser()")
+  && workspaceRead.includes("motaweri_profiles")
+  && workspaceRead.includes("motaweri_projects")
+  && workspaceRead.includes("motaweri_messages")
+  && workspaceRead.includes("motaweri_project_specs")
+  && workspaceRead.includes("motaweri_jobs")
+  && workspaceRead.includes("motaweri_artifacts")
+  && !workspaceRead.includes("SUPABASE_SERVICE_ROLE_KEY")
+  && !workspaceRead.includes("\\"Access-Control-Allow-Origin\\": \\\"*\\""));
+check("workspace config exposes only Supabase URL and public anon key",
+  workspaceRead.includes("view === \\\"config\\\"")
+  && workspaceRead.includes("anonKey")
+  && !workspaceRead.includes("SERVICE_ROLE"));
+check("Supabase deployment publishes workspace read Edge Function",
+  read(".github/workflows/deploy-supabase.yml").includes("supabase functions deploy workspace-read")
+  && read(".github/workflows/ci.yml").includes("supabase/functions/workspace-read/index.ts"));
 check("Supabase deployment publishes the generation Edge Function and validates Gemini configuration",
   read(".github/workflows/deploy-supabase.yml").includes("supabase functions deploy enqueue-generation")
   && read(".github/workflows/deploy-supabase.yml").includes("GEMINI_API_KEY"));
