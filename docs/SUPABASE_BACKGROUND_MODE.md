@@ -2,7 +2,7 @@
 
 ## Status
 
-This branch now contains the database foundation, a trusted project-creation RPC, and authenticated `create-project` / `enqueue-build` Edge Functions. It does **not** yet switch the running application to Supabase, dispatch GitHub Actions, or make BANJAR production-ready. The existing Express/file-backed server and its custom session identities remain active until the identity migration, repository adapter, and worker integration are completed and tested.
+This branch contains the Supabase schema and security migrations, authenticated project/build Edge Functions, a GitHub-hosted queue worker workflow, and a Supabase-authenticated workspace. The workspace can create projects and persist chat; chat now invokes BANJAR's consultation-question generator and stores its response through a server-only service-role writer. This is a partial integration, not a production launch: the migrations have not been applied to a live Supabase project in this task, the answer-to-PRD/approval and source-upload flow is incomplete, and legacy identity/data migration remains outstanding. The legacy file-backed API remains alongside the Supabase `/api/v2` routes.
 
 ## Target flow
 
