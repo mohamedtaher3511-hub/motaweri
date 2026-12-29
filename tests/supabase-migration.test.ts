@@ -13,6 +13,7 @@ const trialRead = read("supabase/migrations/20261229000600_trial_usage_read_rpc.
 const workerCallbacks = read("supabase/migrations/20261229000700_worker_callbacks.sql");
 const workerClaims = read("supabase/migrations/20261229000800_worker_platform_claims.sql");
 const projectSpecs = read("supabase/migrations/20261229000900_project_specs.sql");
+const queueControls = read("supabase/migrations/20261229001000_job_pause_resume.sql");
 const enqueue = read("supabase/functions/enqueue-build/index.ts");
 const createProject = read("supabase/functions/create-project/index.ts");
 const gateway = read("src/server/supabaseGateway.ts");
@@ -33,7 +34,7 @@ const pairedDollarQuotes = (source: string) =>
   (source.match(/as \$\$/g) || []).length === (source.match(/^\$\$;$/gm) || []).length;
 
 check("all database functions use paired PostgreSQL dollar quotes",
-  [initial, hardening, rolePolicy, projectCreation, atomicEnqueue, trialRead, workerCallbacks, workerClaims, projectSpecs].every(pairedDollarQuotes));
+  [initial, hardening, rolePolicy, projectCreation, atomicEnqueue, trialRead, workerCallbacks, workerClaims, projectSpecs, queueControls].every(pairedDollarQuotes));
 check("tenant tables have RLS enabled",
   ["motaweri_profiles", "motaweri_projects", "motaweri_jobs", "motaweri_messages", "motaweri_artifacts"]
     .every((table) => initial.includes(`alter table public.${table} enable row level security`)));
@@ -239,5 +240,17 @@ check("workspace lists verified artifacts and downloads them through the authent
   && supabaseUi.includes("/download")
   && supabaseUi.includes("artifact.verified")
   && supabaseUi.includes("ملفات التسليم والتحقق"));
+
+
+check("queue pause and resume are authenticated and limited to safe queued states",
+  queueControls.includes("auth.uid() is null")
+  && queueControls.includes("current_status <> 'BUILD_QUEUED'")
+  && queueControls.includes("current_status <> 'PAUSED'")
+  && queueControls.includes("grant execute on function public.motaweri_set_job_queue_state(text,text) to authenticated"));
+check("workspace exposes pause/resume only for queued or paused jobs",
+  serverApp.includes("/jobs/:jobId/:action")
+  && gateway.includes("motaweri_set_job_queue_state")
+  && supabaseUi.includes("changeJobState('pause')")
+  && supabaseUi.includes("changeJobState('resume')"));
 
 process.stdout.write("Supabase migration and API checks completed.\n");
