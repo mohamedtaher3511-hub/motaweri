@@ -365,8 +365,10 @@ export const SupabaseWorkspace: React.FC = () => {
     setBusy(true); setError('');
     try {
       const result = await api<{ jobId: string; status: string }>(
-        `/api/v2/projects/${encodeURIComponent(selected.id)}/jobs/${encodeURIComponent(jobs[0].id)}/${action}`,
-        { method: 'POST' },
+        '/functions/v1/workspace-action',
+        { method: 'POST', body: JSON.stringify({
+          action: 'job-state', state: action, projectId: selected.id, jobId: jobs[0].id,
+        }) },
       );
       setJobs((items) => items.map((job, index) => index === 0
         ? { ...job, status: result.status, current_step_message: action === 'pause'
@@ -382,7 +384,10 @@ export const SupabaseWorkspace: React.FC = () => {
     setBusy(true); setError('');
     try {
       const result = await api<{ url: string }>(
-        `/api/v2/projects/${encodeURIComponent(selected.id)}/artifacts/${encodeURIComponent(artifactId)}/download`,
+        '/functions/v1/workspace-action',
+        { method: 'POST', body: JSON.stringify({
+          action: 'artifact-download', projectId: selected.id, artifactId,
+        }) },
       );
       window.location.assign(result.url);
     } catch (reason) {
