@@ -18,6 +18,9 @@ const gateway = read("src/server/supabaseGateway.ts");
 const supabaseWorker = read("worker/supabaseClient.ts");
 const workerMain = read("worker/worker.ts");
 const workerWorkflow = read(".github/workflows/supabase-build-worker.yml");
+const supabaseUi = read("src/components/SupabaseWorkspace.tsx");
+const appEntry = read("src/App.tsx");
+const serverApp = read("src/server/app.ts");
 const api = read("src/server/app.ts");
 
 function check(name: string, condition: unknown) {
@@ -143,6 +146,21 @@ check("enqueue validates bearer identity, ownership, digest, and scoped storage 
   && enqueue.includes("project.owner_id !== authData.user.id")
   && enqueue.includes("^[a-f0-9]{64}$")
   && enqueue.includes("expectedPrefix"));
+check("Supabase auth config exposes only the public anon key and never service credentials",
+  serverApp.includes("app.get('/api/v2/auth/config'")
+  && serverApp.includes("SUPABASE_ANON_KEY")
+  && !serverApp.includes("SUPABASE_SERVICE_ROLE_KEY"));
+check("frontend uses Supabase password auth and does not auto-select demo users",
+  supabaseUi.includes("/auth/v1/token?grant_type=password")
+  && supabaseUi.includes("/auth/v1/signup")
+  && supabaseUi.includes("motaweri.supabase.session.v1")
+  && appEntry.includes("<SupabaseWorkspace />")
+  && appEntry.includes("config?.enabled === true"));
+check("Supabase workspace uses authenticated v2 project and message APIs",
+  supabaseUi.includes("/api/v2/me")
+  && supabaseUi.includes("/api/v2/projects")
+  && supabaseUi.includes("/messages")
+  && supabaseUi.includes("Authorization: `Bearer ${session.access_token}`"));
 check("enqueue dispatches a GitHub worker without losing the durable job on dispatch failure",
   enqueue.includes("MOTAWERI_GITHUB_TOKEN")
   && enqueue.includes("MOTAWERI_GITHUB_REPOSITORY")
