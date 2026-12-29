@@ -309,7 +309,8 @@ check("BANJAR generation claims are atomic and store only hashed lease tokens",
 check("BANJAR generation heartbeat and completion reject expired or invalid leases",
   banjarGeneration.includes("motaweri_renew_generation_lease")
   && banjarGeneration.includes("motaweri_complete_generation")
-  && banjarGeneration.includes("lease_expires_at is null or task_row.lease_expires_at <= now()")
+  && banjarGeneration.includes("task_row.lease_expires_at is null")
+  && banjarGeneration.includes("task_row.lease_expires_at <= now()")
   && banjarGeneration.includes("lease_token_hash = encode(digest(p_lease_token, 'sha256'), 'hex')"));
 check("BANJAR source completion validates private user/project/task path, SHA-256, and archive size",
   banjarGeneration.includes("expected_prefix := task_row.user_id::text || '/' || task_row.project_id || '/' || task_row.id::text || '/'")
