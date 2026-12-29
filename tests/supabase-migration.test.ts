@@ -389,3 +389,10 @@ check("Supabase API proxies generation to the durable Edge Function instead of r
   serverApp.includes("/functions/v1/enqueue-generation")
   && !serverApp.slice(serverApp.indexOf("/api/v2/projects/:projectId/source/build"), serverApp.indexOf("/api/v2/projects/:projectId/builds")).includes("BanjarAgent.generateFiles"));
 process.stdout.write("BANJAR generation queue checks completed.\n");
+
+const deployScript = read("scripts/deploy-supabase.sh");
+check("manual Supabase deployment configures workspace-read and all required Edge Function secrets",
+  deployScript.includes("supabase functions deploy workspace-read")
+  && deployScript.includes("SUPABASE_ANON_KEY=$SUPABASE_ANON_KEY")
+  && deployScript.includes("SUPABASE_SERVICE_ROLE_KEY=$SUPABASE_SERVICE_ROLE_KEY")
+  && deployScript.includes("MOTAWERI_ALLOWED_ORIGIN=$MOTAWERI_ALLOWED_ORIGIN"));
