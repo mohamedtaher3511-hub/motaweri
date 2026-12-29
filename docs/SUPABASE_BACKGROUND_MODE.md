@@ -27,6 +27,21 @@ The initial migration creates tenant-scoped tables: `motaweri_profiles`, `motawe
 
 It enables row-level security, defaults new signups to `REGULAR_CLIENT`, protects role/trial and project ownership/billing fields from client edits, and adds an atomic worker-claim RPC. Migration `20261229000400_secure_project_creation.sql` adds `motaweri_create_project`, which derives the role from the authenticated profile, leaves VIP quotes empty until the owner completes consultation, and atomically enforces one free Android project and one free website per regular client. The `create-project` Edge Function validates the Supabase JWT and calls this RPC without exposing the service-role key. Migration `20261229000600_trial_usage_read_rpc.sql` exposes only the signed-in user's consumed trial platforms, without granting direct reads of the private trial ledger. Migration `20261229000700_worker_callbacks.sql` adds service-role-only, lease-checked progress, completion, and failure RPCs; completion is rejected unless tests pass and a verified APK or website artifact exists. Migration `20261229000800_worker_platform_claims.sql` restricts each worker's claims to the Android/website platforms its Docker capabilities report. Migration `20261229000500_atomic_build_enqueue.sql` adds a service-role-only RPC that locks each project while queueing, preventing duplicate concurrent active builds. The enqueue Edge Function now uses this RPC and restricts browser CORS to `MOTAWERI_ALLOWED_ORIGIN`. Set `MOTAWERI_ALLOWED_ORIGIN` to the exact deployed frontend origin for browser CORS.
 
+## Supabase worker runtime
+
+The existing isolated Docker builder can now use the Supabase queue backend. Start it in an environment that has Docker and the Android/website builder images available:
+
+```sh
+MOTAWERI_WORKER_BACKEND=supabase \
+SUPABASE_URL=https://YOUR_PROJECT.supabase.co \
+SUPABASE_SERVICE_ROLE_KEY=YOUR_SERVER_ONLY_SERVICE_ROLE_KEY \
+npm run worker
+```
+
+Keep `SUPABASE_SERVICE_ROLE_KEY` only in the worker's server-side secret environment. Never put it in Vite variables, browser code, an APK, or a client-visible configuration file. The worker can claim only platforms reported by its Docker capability detection. It verifies source archive hashes, uploads artifacts to the private bucket, reads them back to verify SHA-256, and uses lease-checked database RPCs for progress and completion.
+
+The queue survives app closure and network disconnection because its state is in Postgres. **Execution still requires a worker process to be running somewhere with Docker.** The queue does not create a free, always-on computer by itself. A local computer can act as a worker only while it remains powered on and connected; a hosted runner is temporary and subject to its runtime and free-minute limits.
+
 ## Required integration work before launch
 
 - Migrate identity first: the current Express app uses custom `UserAccount` IDs and `SESSION_SECRET` tokens, while Supabase tables require `auth.users` UUIDs and Supabase JWTs. Define and test an explicit account-link/migration path before routing existing users to Supabase; do not silently create duplicate accounts or reset owner/VIP roles.
