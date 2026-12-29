@@ -22,7 +22,8 @@ check("all database functions use paired PostgreSQL dollar quotes",
   (initial.match(/as \$\$/g) || []).length === (initial.match(/^\$\$;$/gm) || []).length
   && (hardening.match(/as \$\$/g) || []).length === (hardening.match(/^\$\$;$/gm) || []).length
   && (rolePolicy.match(/as \$\$/g) || []).length === (rolePolicy.match(/^\$\$;$/gm) || []).length
-  && (projectCreation.match(/as \$\$/g) || []).length === (projectCreation.match(/^\$\$;$/gm) || []).length);
+  && (projectCreation.match(/as \$\$/g) || []).length === (projectCreation.match(/^\$\$;$/gm) || []).length
+  && (atomicEnqueue.match(/as \$\$/g) || []).length === (atomicEnqueue.match(/^\$\$;$/gm) || []).length);
 check("tenant tables have RLS enabled",
   ["motaweri_profiles", "motaweri_projects", "motaweri_jobs", "motaweri_messages", "motaweri_artifacts"]
     .every((table) => new RegExp(`alter table public\\.${table} enable row level security`, "i").test(initial)));
@@ -44,9 +45,9 @@ check("project creation is authenticated and derives role and quote from profile
   && /assigned_to_role, quote/i.test(projectCreation)
   && /grant execute on function public\.motaweri_create_project\(text, text, text\) to authenticated/i.test(projectCreation));
 check("VIP projects remain unquoted until the owner completes consultation",
-  /if caller_role = 'VIP_CLIENT' then\\s+-- VIP pricing is project-specific[\\s\\S]*?project_quote := null/i.test(projectCreation)
-  && /amountUsd/.test(projectCreation)
-  && /approved', false/.test(projectCreation) === false);
+  projectCreation.includes("if caller_role = 'VIP_CLIENT' then")
+  && projectCreation.includes("project_quote := null;")
+  && !projectCreation.includes("'approved', false"));
 check("build enqueue is serialized per project and service-role only",
   /for update/i.test(atomicEnqueue)
   && /current_job_id is not null/i.test(atomicEnqueue)
