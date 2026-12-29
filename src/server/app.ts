@@ -35,6 +35,7 @@ import {
   authenticateSupabaseToken,
   createSupabaseMessage,
   createSupabaseProject,
+  enqueueSupabaseBuild,
   listSupabaseMessages,
   listSupabaseProjects,
   SupabaseGatewayError,
@@ -1470,6 +1471,30 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
   });
 
   app.get('/api/v2/projects/:projectId/messages', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    try {
+      await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      if (!projects.some((project) => project.id === req.params.projectId)) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      const messages = await listSupabaseMessages(token, req.params.projectId);
+      return res.json(messages.map(mapSupabaseMessage));
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.post('/api/v2/projects/:projectId/messages', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    const body = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    if (!body) return res.status(400).json({ error: 'Message text is required' });
+    try {
+      const identity = await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      if (!projects.some((project) => proje  app.get('/api/v2/projects/:projectId/messages', async (req, res) => {
     const token = getSupabaseBearer(req, res);
     if (!token) return;
     try {
