@@ -39,6 +39,8 @@ services:
       OWNER_ACCESS_CODE: ${OWNER_ACCESS_CODE:-}
       SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET must be set (>=32 random chars) in .env for production}
       SOURCE_TOKEN_SECRET: ${SOURCE_TOKEN_SECRET:?SOURCE_TOKEN_SECRET must be set (>=32 distinct random chars) in .env for production}
+      SUPABASE_URL: ${SUPABASE_URL:-}
+      SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY:-}
       MOTAWERI_BUILD_WORKER_TOKEN: ${MOTAWERI_BUILD_WORKER_TOKEN:-}
     volumes:
       - motaweri_data:/data
