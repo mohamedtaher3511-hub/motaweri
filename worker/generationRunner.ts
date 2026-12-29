@@ -129,19 +129,10 @@ async function processOne(): Promise<boolean> {
     const storedDigest = crypto.createHash('sha256').update(storedBytes).digest('hex');
     if (storedDigest !== digest) throw new Error('Stored generated source archive failed SHA-256 verification');
 
-    const buildJobId = crypto.randomUUID();
-    const queuedBuild = await rpc<string>('motaweri_enqueue_build', {
-      p_job_id: buildJobId,
-      p_project_id: task.project_id,
-      p_user_id: task.user_id,
-      p_platform: task.payload.platform,
-      p_payload: {
-        platform: task.payload.platform,
-        source_archive_path: storagePath,
-        source_sha256: digest,
-      },
+    const buildJobId = await rpc<string>('motaweri_enqueue_build_from_generation', {
+      p_task_id: task.id,
     });
-    if (queuedBuild !== buildJobId) throw new Error('Supabase returned an invalid build job id');
+    if (!buildJobId) throw new Error('Supabase did not return the idempotent build job reference');
 
     // Dispatch the existing isolated compile worker. The durable build job remains
     // queued if GitHub dispatch is unavailable and can be retried independently.
