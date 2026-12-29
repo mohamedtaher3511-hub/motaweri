@@ -137,7 +137,7 @@ begin
       lease_token_hash = null,
       lease_expires_at = null,
       last_error = coalesce(last_error, 'Generation worker lease expired')
-  where status = 'GENERATING' and lease_expires_at <= now();
+  where status = 'GENERATING' and (lease_expires_at is null or lease_expires_at <= now());
 
   select * into claimed
   from public.motaweri_generation_tasks
