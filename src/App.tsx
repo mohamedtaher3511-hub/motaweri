@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { SupabaseWorkspace } from './components/SupabaseWorkspace.tsx';
 import { UserAccount, Project, ChatMessage, PlatformQuotas, ProjectJob } from './types.ts';
 import { Navbar } from './components/Navbar.tsx';
 import { ChatRoom } from './components/ChatRoom.tsx';
