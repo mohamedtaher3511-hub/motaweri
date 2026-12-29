@@ -101,11 +101,38 @@ Deno.serve(async (req: Request) => {
   }
   if (queuedId !== jobId) return json(500, { error: "Build queue returned an invalid job reference" }, origin);
 
-  // This persists a durable queue item only. The separate worker integration
-  // must be deployed before the UI can truthfully show BUILDING or completion.
+  // Dispatch a short-lived GitHub-hosted worker run. If dispatch is not configured
+  // or GitHub is temporarily unavailable, keep the durable job queued for retry.
+  const githubToken = Deno.env.get("MOTAWERI_GITHUB_TOKEN") || "";
+  const githubRepository = Deno.env.get("MOTAWERI_GITHUB_REPOSITORY") || "";
+  let workerDispatched = false;
+  if (githubToken && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(githubRepository)) {
+    try {
+      const dispatchResponse = await fetch(`https://api.github.com/repos/${githubRepository}/dispatches`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${githubToken}`,
+          Accept: "application/vnd.github+json",
+          "X-GitHub-Api-Version": "2022-11-28",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          event_type: "motaweri-build-queued",
+          client_payload: { jobId },
+        }),
+      });
+      workerDispatched = dispatchResponse.status === 204;
+    } catch {
+      workerDispatched = false;
+    }
+  }
+
   return json(202, {
     jobId,
     status: "BUILD_QUEUED",
-    message: "Job saved. Background execution is not enabled until the worker is deployed.",
+    workerDispatched,
+    message: workerDispatched
+      ? "Build queued and background worker workflow dispatched."
+      : "Build queued, but worker dispatch is not configured or unavailable.",
   }, origin);
 });
