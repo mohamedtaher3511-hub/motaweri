@@ -22,6 +22,8 @@ jobs:
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      MOTAWERI_GITHUB_TOKEN: ${{ secrets.MOTAWERI_GITHUB_TOKEN }}
+      MOTAWERI_GITHUB_REPOSITORY: ${{ github.repository }}
       BANJAR_AI_PROVIDER: gemini
       MOTAWERI_GENERATION_WORKER_NAME: github-actions-banjar
       MOTAWERI_GENERATION_IDLE_POLLS: "3"
