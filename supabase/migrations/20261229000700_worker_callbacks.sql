@@ -59,6 +59,14 @@ begin
   if coalesce((p_test_report->>'passed')::boolean, false) is not true then
     raise exception 'A passing test report is required to complete a build' using errcode = '22023';
   end if;
+  if not exists (
+    select 1 from public.motaweri_artifacts a
+    where a.job_id = p_job_id
+      and a.verified = true
+      and a.kind in ('APK','WEBSITE_DIST')
+  ) then
+    raise exception 'A verified platform artifact is required to complete a build' using errcode = '22023';
+  end if;
 
   update public.motaweri_jobs
   set status = 'COMPLETED',
