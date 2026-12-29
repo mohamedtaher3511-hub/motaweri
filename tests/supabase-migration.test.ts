@@ -14,6 +14,10 @@ const workerCallbacks = read("supabase/migrations/20261229000700_worker_callback
 const workerClaims = read("supabase/migrations/20261229000800_worker_platform_claims.sql");
 const projectSpecs = read("supabase/migrations/20261229000900_project_specs.sql");
 const queueControls = read("supabase/migrations/20261229001000_job_pause_resume.sql");
+const banjarGeneration = read("supabase/migrations/20261230000100_banjar_generation_queue.sql");
+const generationEdge = read("supabase/functions/enqueue-generation/index.ts");
+const generationWorker = read("worker/generationRunner.ts");
+const generationWorkflow = read(".github/workflows/supabase-generation-worker.yml");
 const enqueue = read("supabase/functions/enqueue-build/index.ts");
 const createProject = read("supabase/functions/create-project/index.ts");
 const gateway = read("src/server/supabaseGateway.ts");
@@ -34,7 +38,7 @@ const pairedDollarQuotes = (source: string) =>
   (source.match(/as \$\$/g) || []).length === (source.match(/^\$\$;$/gm) || []).length;
 
 check("all database functions use paired PostgreSQL dollar quotes",
-  [initial, hardening, rolePolicy, projectCreation, atomicEnqueue, trialRead, workerCallbacks, workerClaims, projectSpecs, queueControls].every(pairedDollarQuotes));
+  [initial, hardening, rolePolicy, projectCreation, atomicEnqueue, trialRead, workerCallbacks, workerClaims, projectSpecs, queueControls, banjarGeneration].every(pairedDollarQuotes));
 check("tenant tables have RLS enabled",
   ["motaweri_profiles", "motaweri_projects", "motaweri_jobs", "motaweri_messages", "motaweri_artifacts"]
     .every((table) => initial.includes(`alter table public.${table} enable row level security`)));
@@ -285,7 +289,6 @@ check("VIP build creation is blocked until the project owner approves the quote 
 process.stdout.write("Supabase migration and API checks completed.\n");
 
 
-const banjarGeneration = read("supabase/migrations/20261230000100_banjar_generation_queue.sql");
 check("BANJAR generation queue has tenant isolation and no client write privileges",
   banjarGeneration.includes("create table if not exists public.motaweri_generation_tasks")
   && banjarGeneration.includes("alter table public.motaweri_generation_tasks enable row level security")
@@ -313,4 +316,27 @@ check("BANJAR source completion validates private user/project/task path, SHA-25
 check("BANJAR generation failures retry only within the configured attempt limit",
   banjarGeneration.includes("p_retryable and task_row.attempts < task_row.max_attempts")
   && banjarGeneration.includes("grant execute on function public.motaweri_fail_generation(uuid,text,text,boolean) to service_role"));
-process.stdout.write("BANJAR generation queue checks completed.\\n");
+
+check("BANJAR generation Edge Function authenticates the user and queues through the trusted RPC",
+  generationEdge.includes('auth.getUser()')
+  && generationEdge.includes('motaweri_enqueue_generation')
+  && generationEdge.includes('motaweri-generation-queued')
+  && !generationEdge.includes('SUPABASE_SERVICE_ROLE_KEY", authorization'));
+check("BANJAR worker uses the real agent, requires configured AI, and validates generated source paths",
+  generationWorker.includes("BanjarAgent.generateFiles")
+  && generationWorker.includes("provider.status.configured")
+  && generationWorker.includes("allowFallback: false")
+  && generationWorker.includes("safePath")
+  && generationWorker.includes("motaweri_complete_generation"));
+check("BANJAR worker verifies stored source bytes before queueing isolated compilation",
+  generationWorker.includes("motaweri_enqueue_build")
+  && generationWorker.includes("storedDigest !== digest")
+  && generationWorker.includes("motaweri-build-queued"));
+check("BANJAR generation workflow requires server-only Gemini and Supabase secrets",
+  generationWorkflow.includes("secrets.GEMINI_API_KEY")
+  && generationWorkflow.includes("secrets.SUPABASE_SERVICE_ROLE_KEY")
+  && generationWorkflow.includes("npx tsx worker/generationRunner.ts"));
+check("Supabase API proxies generation to the durable Edge Function instead of running AI inline",
+  serverApp.includes("/functions/v1/enqueue-generation")
+  && !serverApp.slice(serverApp.indexOf("/api/v2/projects/:projectId/source/build"), serverApp.indexOf("/api/v2/projects/:projectId/builds")).includes("BanjarAgent.generateFiles"));
+\nprocess.stdout.write("BANJAR generation queue checks completed.\\n");
