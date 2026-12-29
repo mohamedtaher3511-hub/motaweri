@@ -1,0 +1,85 @@
+name: MOTAWERI Deploy Supabase
+
+on:
+  workflow_dispatch:
+    inputs:
+      project_ref:
+        description: Supabase Project Ref
+        required: true
+        default: jakicrnfevoaeubhwsvt
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: motaweri-supabase-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Apply database migrations and deploy Edge Functions
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+      SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      MOTAWERI_GITHUB_TOKEN: ${{ secrets.MOTAWERI_GITHUB_TOKEN }}
+      MOTAWERI_ALLOWED_ORIGIN: ${{ secrets.MOTAWERI_ALLOWED_ORIGIN }}
+      PROJECT_REF: ${{ inputs.project_ref }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate deployment secrets and project target
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in SUPABASE_ACCESS_TOKEN SUPABASE_DB_PASSWORD SUPABASE_ANON_KEY SUPABASE_SERVICE_ROLE_KEY MOTAWERI_GITHUB_TOKEN MOTAWERI_ALLOWED_ORIGIN PROJECT_REF; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::Missing required GitHub Actions secret or input: $name"
+              exit 1
+            fi
+          done
+          if [[ ! "$PROJECT_REF" =~ ^[a-z0-9]{20}$ ]]; then
+            echo "::error::Project Ref format is invalid."
+            exit 1
+          fi
+          echo "Target Supabase project: $PROJECT_REF"
+          echo "Secret values are not printed."
+
+      - name: Install Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Link Supabase project
+        shell: bash
+        run: supabase link --project-ref "$PROJECT_REF" --password "$SUPABASE_DB_PASSWORD"
+
+      - name: Apply committed database migrations
+        shell: bash
+        run: supabase db push --yes --remote --password "$SUPABASE_DB_PASSWORD"
+
+      - name: Deploy MOTAWERI Edge Functions
+        shell: bash
+        run: |
+          set -euo pipefail
+          supabase functions deploy create-project --project-ref "$PROJECT_REF" --yes
+          supabase functions deploy enqueue-build --project-ref "$PROJECT_REF" --yes
+
+      - name: Configure Edge Function secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          supabase secrets set             "SUPABASE_ANON_KEY=$SUPABASE_ANON_KEY"             "SUPABASE_SERVICE_ROLE_KEY=$SUPABASE_SERVICE_ROLE_KEY"             "MOTAWERI_GITHUB_TOKEN=$MOTAWERI_GITHUB_TOKEN"             "MOTAWERI_GITHUB_REPOSITORY=mohamedtaher3511-hub/motaweri"             "MOTAWERI_ALLOWED_ORIGIN=$MOTAWERI_ALLOWED_ORIGIN"             --project-ref "$PROJECT_REF"             --yes
+
+      - name: Deployment summary
+        if: success()
+        run: |
+          echo "Database migrations and Edge Functions deployed successfully."
+          echo "Supabase URL: https://$PROJECT_REF.supabase.co"
+          echo "The GitHub Actions worker repository secrets must still be configured separately."
