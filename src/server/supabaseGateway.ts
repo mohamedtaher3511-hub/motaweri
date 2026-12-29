@@ -344,3 +344,51 @@ export async function listSupabaseProjectJobs(
     url, anonKey, token, `/rest/v1/motaweri_jobs?${query.toString()}`,
   );
 }
+
+
+export interface SupabaseArtifactRow {
+  id: string;
+  project_id: string;
+  job_id: string | null;
+  kind: "SOURCE_ARCHIVE" | "APK" | "AAB" | "WEBSITE_DIST" | "BUILD_REPORT";
+  storage_path: string;
+  file_name: string;
+  size_bytes: number;
+  sha256: string;
+  verified: boolean;
+  signed: boolean | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+}
+
+export async function listSupabaseProjectArtifacts(
+  token: string,
+  projectId: string,
+): Promise<SupabaseArtifactRow[]> {
+  const { url, anonKey } = getConfig();
+  const query = new URLSearchParams({
+    select: "id,project_id,job_id,kind,storage_path,file_name,size_bytes,sha256,verified,signed,metadata,created_at",
+    project_id: `eq.${projectId}`,
+    order: "created_at.desc",
+  });
+  return requestJson(
+    url, anonKey, token, `/rest/v1/motaweri_artifacts?${query.toString()}`,
+  );
+}
+
+export async function createSupabaseArtifactSignedUrl(storagePath: string): Promise<string> {
+  const url = process.env.SUPABASE_URL?.trim().replace(/\/+$/, "");
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (!url || !serviceKey) {
+    throw new SupabaseGatewayError(503, "Private artifact downloads are not configured");
+  }
+  const encodedPath = storagePath.split("/").map(encodeURIComponent).join("/");
+  const result = await supabaseAdminRequest<{ signedURL?: string }>(
+    `/storage/v1/object/sign/motaweri-private/${encodedPath}`,
+    { method: "POST", body: JSON.stringify({ expiresIn: 300 }) },
+  );
+  if (!result?.signedURL) throw new SupabaseGatewayError(502, "Could not create a private artifact download link");
+  if (/^https?:\/\//i.test(result.signedURL)) return result.signedURL;
+  if (result.signedURL.startsWith("/storage/v1/")) return `${url}${result.signedURL}`;
+  return `${url}/storage/v1${result.signedURL.startsWith("/") ? "" : "/"}${result.signedURL}`;
+}
