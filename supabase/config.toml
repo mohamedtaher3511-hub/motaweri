@@ -4,3 +4,6 @@
 # Then apply the committed SQL migrations with:
 #   npx supabase db push
 project_id = "motaweri"
+
+[functions.workspace-read]
+verify_jwt = false
