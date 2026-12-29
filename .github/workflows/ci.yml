@@ -2,7 +2,7 @@ name: MOTAWERI CI Verification (Phase 3.1)
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, feat/supabase-background-queue ]
   pull_request:
   workflow_dispatch:
 
