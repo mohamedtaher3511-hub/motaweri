@@ -224,4 +224,20 @@ check("workspace polls and renders durable job progress",
   && supabaseUi.includes("setInterval(() => void loadJobs(), 5000)")
   && supabaseUi.includes("jobs[0].progress_percent"));
 
+
+check("artifact downloads require tenant visibility and verified artifact metadata",
+  serverApp.includes("/api/v2/projects/:projectId/artifacts")
+  && serverApp.includes("!artifact.verified")
+  && serverApp.includes("createSupabaseArtifactSignedUrl")
+  && gateway.includes("listSupabaseProjectArtifacts"));
+check("private artifact links expire after five minutes and stay server-signed",
+  gateway.includes("/storage/v1/object/sign/motaweri-private/")
+  && gateway.includes("expiresIn: 300")
+  && gateway.includes("SUPABASE_SERVICE_ROLE_KEY"));
+check("workspace lists verified artifacts and downloads them through the authenticated API",
+  supabaseUi.includes("/artifacts")
+  && supabaseUi.includes("/download")
+  && supabaseUi.includes("artifact.verified")
+  && supabaseUi.includes("ملفات التسليم والتحقق"));
+
 process.stdout.write("Supabase migration and API checks completed.\n");
