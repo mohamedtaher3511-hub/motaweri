@@ -5,6 +5,16 @@ import type { UserAccount, Project, ChatMessage, PlatformType, ProjectSpec } fro
 interface PublicAuthConfig { enabled: boolean; url?: string; anonKey?: string }
 interface Session { access_token: string; refresh_token?: string; user: { id: string; email?: string; user_metadata?: { name?: string } } }
 interface Identity extends UserAccount { email: string }
+interface ProjectArtifact {
+  id: string;
+  kind: string;
+  file_name: string;
+  size_bytes: number;
+  sha256: string;
+  verified: boolean;
+  signed: boolean | null;
+  created_at: string;
+}
 interface ProjectJobStatus {
   id: string;
   status: string;
@@ -31,6 +41,7 @@ export const SupabaseWorkspace: React.FC = () => {
   const [selected, setSelected] = useState<Project | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [jobs, setJobs] = useState<ProjectJobStatus[]>([]);
+  const [artifacts, setArtifacts] = useState<ProjectArtifact[]>([]);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -112,6 +123,24 @@ export const SupabaseWorkspace: React.FC = () => {
       } : null); })
       .catch((reason) => { if (active) setError(reason instanceof Error ? reason.message : 'تعذر تحميل وثيقة PRD'); });
     return () => { active = false; };
+  }, [api, selected?.id, session?.access_token]);
+
+  useEffect(() => {
+    if (!session || !selected) { setArtifacts([]); return; }
+    let active = true;
+    const loadArtifacts = async () => {
+      try {
+        const rows = await api<ProjectArtifact[]>(
+          `/api/v2/projects/${encodeURIComponent(selected.id)}/artifacts`,
+        );
+        if (active) setArtifacts(rows);
+      } catch (reason) {
+        if (active) setError(reason instanceof Error ? reason.message : 'تعذر تحميل ملفات التسليم');
+      }
+    };
+    void loadArtifacts();
+    const interval = window.setInterval(() => void loadArtifacts(), 10000);
+    return () => { active = false; window.clearInterval(interval); };
   }, [api, selected?.id, session?.access_token]);
 
   useEffect(() => {
@@ -258,9 +287,22 @@ export const SupabaseWorkspace: React.FC = () => {
     } finally { setBusy(false); }
   };
 
+  const downloadArtifact = async (artifactId: string) => {
+    if (!selected) return;
+    setBusy(true); setError('');
+    try {
+      const result = await api<{ url: string }>(
+        `/api/v2/projects/${encodeURIComponent(selected.id)}/artifacts/${encodeURIComponent(artifactId)}/download`,
+      );
+      window.location.assign(result.url);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'تعذر تنزيل الملف');
+    } finally { setBusy(false); }
+  };
+
   const signOut = () => {
     localStorage.removeItem(SESSION_KEY);
-    setSession(null); setIdentity(null); setProjects([]); setSelected(null); setMessages([]); setJobs([]); setProjectSpec(null);
+    setSession(null); setIdentity(null); setProjects([]); setSelected(null); setMessages([]); setJobs([]); setArtifacts([]); setProjectSpec(null);
     setNotice('تم تسجيل الخروج من هذا الجهاز.');
   };
 
@@ -311,6 +353,16 @@ export const SupabaseWorkspace: React.FC = () => {
                 <div className="h-full rounded-full bg-amber-500 transition-all" style={{ width: `${Math.max(0, Math.min(100, jobs[0].progress_percent))}%` }}/>
               </div>
               <p className="mt-2 text-xs text-slate-400">{jobs[0].last_error || jobs[0].current_step_message}</p>
+            </div>}
+            {artifacts.length > 0 && <div className="border-b border-slate-800 p-4">
+              <h3 className="mb-3 font-bold text-emerald-300">ملفات التسليم والتحقق</h3>
+              <div className="space-y-2">{artifacts.map((artifact) => <div key={artifact.id} className="flex items-center justify-between gap-3 rounded-xl bg-slate-950 p-3">
+                <div className="min-w-0"><b className="block truncate text-sm">{artifact.file_name}</b>
+                  <p className="text-xs text-slate-400">{artifact.kind} · {Math.max(1, Math.round(artifact.size_bytes / 1024))} KB · {artifact.verified ? 'تم التحقق' : 'بانتظار التحقق'}</p>
+                </div>
+                <button type="button" disabled={busy || !artifact.verified} onClick={() => void downloadArtifact(artifact.id)}
+                  className="shrink-0 rounded-lg bg-emerald-700 px-3 py-2 text-xs font-bold disabled:opacity-40">تنزيل</button>
+              </div>)}</div>
             </div>}
             <div className="border-t border-slate-800 p-4 space-y-3">
               <h3 className="font-bold text-amber-300">استكمال استشارة BANJAR</h3>
