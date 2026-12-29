@@ -242,9 +242,8 @@ check("project job progress endpoint is tenant-authenticated and reads the RLS-p
   serverApp.includes("/api/v2/projects/:projectId/jobs")
   && gateway.includes("listSupabaseProjectJobs")
   && gateway.includes("/rest/v1/motaweri_jobs?"));
-check("workspace polls and renders durable job progress",
-  supabaseUi.includes("/api/v2/projects/")
-  && supabaseUi.includes("/jobs")
+check("workspace polls and renders durable job progress through the authenticated read function",
+  supabaseUi.includes("workspaceEndpoint('jobs', selected.id)")
   && supabaseUi.includes("setInterval(() => void loadJobs(), 5000)")
   && supabaseUi.includes("jobs[0].progress_percent"));
 
