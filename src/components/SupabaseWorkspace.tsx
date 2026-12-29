@@ -147,10 +147,10 @@ export const SupabaseWorkspace: React.FC = () => {
     if (!selected || !messageText.trim()) return;
     setBusy(true); setError('');
     try {
-      const created = await api<ChatMessage>(`/api/v2/projects/${encodeURIComponent(selected.id)}/messages`, {
+      const result = await api<{ message: ChatMessage; banjar: ChatMessage }>(`/api/v2/projects/${encodeURIComponent(selected.id)}/messages`, {
         method: 'POST', body: JSON.stringify({ text: messageText.trim() }),
       });
-      setMessages((items) => [...items, created]);
+      setMessages((items) => [...items, result.message, result.banjar]);
       setMessageText('');
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'تعذر إرسال الرسالة'); }
     finally { setBusy(false); }
