@@ -34,6 +34,27 @@ async function rpc<T>(name: string, args: Record<string, unknown>): Promise<T> {
   return data as T;
 }
 
+async function recordBanjarMessage(projectId: string, body: string, metadata: Record<string, unknown>) {
+  await fetch(`${supabaseUrl}/rest/v1/motaweri_messages`, {
+    method: 'POST',
+    headers: {
+      apikey: serviceKey,
+      Authorization: `Bearer ${serviceKey}`,
+      'Content-Type': 'application/json',
+      Prefer: 'return=minimal',
+    },
+    body: JSON.stringify({
+      id: `msg_${crypto.randomUUID()}`,
+      project_id: projectId,
+      sender: 'BANJAR',
+      body: body.slice(0, 4000),
+      metadata,
+    }),
+  }).then(async response => {
+    if (!response.ok) throw new Error(`Could not record BANJAR project message (${response.status})`);
+  });
+}
+
 function safePath(root: string, relative: string): string {
   if (!relative || path.isAbsolute(relative) || relative.includes('\\') || relative.split('/').some(part => !part || part === '.' || part === '..')) {
     throw new Error('Generated file contains an unsafe relative path');
@@ -155,6 +176,13 @@ async function processOne(): Promise<boolean> {
     }
 
     fs.rmSync(archivePath, { force: true });
+    await recordBanjarMessage(
+      task.project_id,
+      buildDispatched
+        ? `اكتمل توليد ${generated.files.length} ملفاً مصدرياً والتحقق من الأرشيف. أُرسلت مهمة البناء ${buildJobId} إلى العامل المعزول.`
+        : `اكتمل توليد ${generated.files.length} ملفاً مصدرياً والتحقق من الأرشيف. مهمة البناء ${buildJobId} محفوظة في الطابور، لكن تشغيل العامل لم يتأكد بعد.`,
+      { type: 'SOURCE_GENERATED_AND_BUILD_QUEUED', generationTaskId: task.id, jobId: buildJobId, sha256: digest, fileCount: generated.files.length, workerDispatched: buildDispatched },
+    ).catch(error => process.stderr.write(`BANJAR_MESSAGE_WARNING: ${error instanceof Error ? error.message : String(error)}\n`));
     process.stdout.write(`SOURCE_READY task=${task.id} buildJob=${buildJobId} dispatched=${buildDispatched} files=${generated.files.length} sha256=${digest}\n`);
     return true;
   } catch (error) {
@@ -165,6 +193,11 @@ async function processOne(): Promise<boolean> {
       p_error: message.slice(0, 1800),
       p_retryable: true,
     }).catch(() => undefined);
+    await recordBanjarMessage(
+      task.project_id,
+      `تعذر على BANJAR إكمال توليد ملفات المصدر في هذه المحاولة: ${message.slice(0, 900)}`,
+      { type: 'SOURCE_GENERATION_FAILED', generationTaskId: task.id },
+    ).catch(() => undefined);
     process.stderr.write(`GENERATION_FAILED task=${task.id}: ${message.slice(0, 500)}\n`);
     return true;
   } finally {
