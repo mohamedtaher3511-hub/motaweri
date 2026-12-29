@@ -23,12 +23,7 @@ Deno.serve(async (req: Request) => {
   const supabaseUrl = Deno.env.get("SUPABASE_URL");
   const anonKey = Deno.env.get("SUPABASE_ANON_KEY");
   const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
-  const githubToken = Deno.env.get("MOTAWERI_GITHUB_DISPATCH_TOKEN");
-  const githubOwner = Deno.env.get("MOTAWERI_GITHUB_OWNER");
-  const githubRepo = Deno.env.get("MOTAWERI_GITHUB_REPO");
-  const githubWorkflow = Deno.env.get("MOTAWERI_GITHUB_WORKFLOW") || "supabase-background-worker.yml";
-  const githubRef = Deno.env.get("MOTAWERI_GITHUB_REF") || "feat/supabase-background-queue";
-  if (!supabaseUrl || !anonKey || !serviceKey || !githubToken || !githubOwner || !githubRepo) {
+  if (!supabaseUrl || !anonKey || !serviceKey) {
     return json(503, { error: "Background build service is not configured" });
   }
 
@@ -48,7 +43,9 @@ Deno.serve(async (req: Request) => {
   if (!projectId || !["ANDROID", "WEBSITE"].includes(String(platform))) {
     return json(400, { error: "projectId and a supported platform are required" });
   }
-  if (!new RegExp("^" + authData.user.id + "/" + projectId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "/[A-Za-z0-9._-]+\\.tar\\.gz$").test(sourceArchivePath)) {
+  const expectedPrefix = `${authData.user.id}/${projectId}/`;
+  const archiveName = sourceArchivePath.startsWith(expectedPrefix) ? sourceArchivePath.slice(expectedPrefix.length) : "";
+  if (!/^[A-Za-z0-9._-]+\\.tar\\.gz$/.test(archiveName)) {
     return json(400, { error: "Source archive path must be inside the caller's private project folder" });
   }
   if (!/^[a-f0-9]{64}$/.test(sourceSha256)) return json(400, { error: "A valid SHA-256 is required" });
@@ -70,24 +67,11 @@ Deno.serve(async (req: Request) => {
   });
   if (insertError) return json(500, { error: "Could not enqueue build job" });
 
-  const dispatchUrl = `https://api.github.com/repos/${githubOwner}/${githubRepo}/actions/workflows/${githubWorkflow}/dispatches`;
-  const dispatch = await fetch(dispatchUrl, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${githubToken}`,
-      Accept: "application/vnd.github+json",
-      "X-GitHub-Api-Version": "2022-11-28",
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ ref: githubRef, inputs: { job_id: jobId } }),
+  // This persists a durable queue item only. The separate worker integration
+  // must be deployed before the UI can truthfully show BUILDING or completion.
+  return json(202, {
+    jobId,
+    status: "BUILD_QUEUED",
+    message: "Job saved. Background execution is not enabled until the worker is deployed.",
   });
-  if (!dispatch.ok) {
-    await admin.from("motaweri_jobs").update({
-      status: "FAILED",
-      last_error: "GitHub Actions dispatch failed; no build was started.",
-    }).eq("id", jobId);
-    return json(502, { error: "Build job was saved but GitHub Actions did not accept the run" });
-  }
-
-  return json(202, { jobId, status: "BUILD_QUEUED", message: "Build request accepted by GitHub Actions" });
 });
