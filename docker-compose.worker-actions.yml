@@ -1,0 +1,3 @@
+services:
+  motaweri-worker:
+    restart: "no"
