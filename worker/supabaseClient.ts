@@ -79,7 +79,7 @@ export class SupabaseWorkerApiClient implements WorkerApi {
     return { heartbeatIntervalSeconds: Math.max(5, Math.floor(this.config.heartbeatIntervalMs / 1000)) };
   }
 
-  async claimJob(_capabilities: WorkerCapabilities): Promise<ClaimedJobResponse | null> {
+  async claimJob(capabilities: WorkerCapabilities): Promise<ClaimedJobResponse | null> {
     const rows = await this.request<Array<{
       job: {
         id: string;
@@ -92,7 +92,10 @@ export class SupabaseWorkerApiClient implements WorkerApi {
       lease_token: string;
     }>>('/rest/v1/rpc/motaweri_claim_next_job', {
       method: 'POST',
-      body: JSON.stringify({ p_worker_name: this.workerName }),
+      body: JSON.stringify({
+        p_worker_name: this.workerName,
+        p_platforms: capabilities.supportedPlatforms,
+      }),
     });
     const claimed = rows?.[0];
     if (!claimed?.job || !claimed.lease_token) return null;
