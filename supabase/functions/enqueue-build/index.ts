@@ -58,10 +58,13 @@ Deno.serve(async (req: Request) => {
 
   const admin = createClient(supabaseUrl, serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
   const { data: project, error: projectError } = await admin
-    .from("motaweri_projects").select("id, owner_id, platform").eq("id", projectId).maybeSingle();
+    .from("motaweri_projects").select("id, owner_id, platform, assigned_to_role, quote").eq("id", projectId).maybeSingle();
   if (projectError) return json(500, { error: "Could not validate project ownership" }, origin);
   if (!project || project.owner_id !== authData.user.id) return json(404, { error: "Project not found" }, origin);
   if (project.platform !== platform) return json(400, { error: "Platform does not match the project" }, origin);
+  if (project.assigned_to_role === "VIP_CLIENT" && (!project.quote || project.quote.approved !== true)) {
+    return json(409, { error: "Owner-issued VIP quote approval is required before a build can be queued" }, origin);
+  }
 
   // A project cannot enter the build queue until the client has explicitly
   // approved a persisted BANJAR PRD. This is enforced server-side, not by UI.
