@@ -1380,6 +1380,14 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
     res.json(appStore.quotas);
   });
 
+  // Public Supabase browser configuration. The anon key is intentionally public;
+  // service-role credentials are never returned by this endpoint.
+  app.get('/api/v2/auth/config', (_req, res) => {
+    const url = process.env.SUPABASE_URL?.trim().replace(/\\/+$/, '') || '';
+    const anonKey = process.env.SUPABASE_ANON_KEY?.trim() || '';
+    return res.json({ enabled: Boolean(url && anonKey), ...(url && anonKey ? { url, anonKey } : {}) });
+  });
+
   // Supabase JWT API (v2). This runs alongside the legacy session API while
   // account linking and the frontend auth migration are completed.
   function getSupabaseBearer(req: express.Request, res: express.Response): string | null {
