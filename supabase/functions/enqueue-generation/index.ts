@@ -52,6 +52,35 @@ Deno.serve(async (req: Request) => {
   }
   if (typeof taskId !== "string") return json(500, { error: "Supabase returned an invalid generation task id" }, origin);
 
+  const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
+  if (!serviceKey) return json(503, { error: "Trusted generation queue access is not configured" }, origin);
+  const admin = createClient(supabaseUrl, serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
+  const { data: task, error: taskError } = await admin
+    .from("motaweri_generation_tasks")
+    .select("status, build_job_id")
+    .eq("id", taskId)
+    .maybeSingle();
+  if (taskError || !task) return json(500, { error: "Could not read the queued BANJAR task" }, origin);
+
+  // A prior generation may already be SOURCE_READY while its build handoff
+  // was interrupted. Retry that handoff idempotently instead of claiming AI work.
+  let eventType = "motaweri-generation-queued";
+  let eventPayload: Record<string, string> = { taskId };
+  let responseStatus = task.status;
+  let buildJobId = task.build_job_id as string | null;
+  if (task.status === "SOURCE_READY") {
+    const { data: queuedBuildId, error: buildError } = await admin.rpc("motaweri_enqueue_build_from_generation", {
+      p_task_id: taskId,
+    });
+    if (buildError || typeof queuedBuildId !== "string") {
+      return json(503, { taskId, status: task.status, error: "Source is ready, but build handoff could not be completed; retry this request." }, origin);
+    }
+    buildJobId = queuedBuildId;
+    eventType = "motaweri-build-queued";
+    eventPayload = { jobId: queuedBuildId };
+    responseStatus = "BUILD_QUEUED";
+  }
+
   const githubToken = Deno.env.get("MOTAWERI_GITHUB_TOKEN") || "";
   const repository = Deno.env.get("MOTAWERI_GITHUB_REPOSITORY") || "";
   let dispatched = false;
@@ -67,7 +96,7 @@ Deno.serve(async (req: Request) => {
             "X-GitHub-Api-Version": "2022-11-28",
             "Content-Type": "application/json",
           },
-          body: JSON.stringify({ event_type: "motaweri-generation-queued", client_payload: { taskId } }),
+          body: JSON.stringify({ event_type: eventType, client_payload: eventPayload }),
         });
         dispatchStatus = response.status;
         if (response.status === 204) { dispatched = true; break; }
@@ -79,11 +108,12 @@ Deno.serve(async (req: Request) => {
 
   return json(202, {
     taskId,
-    status: "GENERATION_QUEUED",
+    status: responseStatus,
     workerDispatched: dispatched,
     workerDispatchStatus: dispatchStatus,
+    buildJobId,
     message: dispatched
-      ? "BANJAR source generation queued and ephemeral GitHub worker dispatched."
-      : "Generation task is durably queued; GitHub worker dispatch is not configured or unavailable.",
+      ? (eventType === "motaweri-build-queued" ? "Verified BANJAR source was handed to the isolated build worker." : "BANJAR source generation queued and ephemeral GitHub worker dispatched.")
+      : "The durable task is saved, but GitHub worker dispatch is not configured or unavailable.",
   }, origin);
 });
