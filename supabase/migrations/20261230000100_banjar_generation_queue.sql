@@ -74,7 +74,7 @@ begin
   end if;
 
   if target.assigned_to_role = 'VIP_CLIENT'
-    and (target.quote is null or target.quote->>'approved' <> 'true') then
+    and coalesce(target.quote->>'approved', 'false') <> 'true' then
     raise exception 'Owner-issued VIP quote approval is required before source generation' using errcode = '42501';
   end if;
 
