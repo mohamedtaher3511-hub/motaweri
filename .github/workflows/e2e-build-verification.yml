@@ -7,11 +7,15 @@ on:
     paths:
       - 'src/server/**'
       - 'worker/**'
+      - 'supabase/functions/**'
+      - 'supabase/migrations/**'
       - 'tests/e2e-website.ts'
+      - 'tests/supabase-migration.test.ts'
       - 'docker-compose.yml'
       - 'Dockerfile'
       - 'Dockerfile.worker'
       - 'android-app/**'
+      - '.github/workflows/supabase-build-worker.yml'
       - '.github/workflows/e2e-build-verification.yml'
 
 permissions:
