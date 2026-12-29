@@ -1,0 +1,6 @@
+# Supabase CLI project configuration for MOTAWERI.
+# Link this local project to your Supabase project with:
+#   npx supabase link --project-ref YOUR_PROJECT_REF
+# Then apply the committed SQL migrations with:
+#   npx supabase db push
+project_id = "motaweri"
