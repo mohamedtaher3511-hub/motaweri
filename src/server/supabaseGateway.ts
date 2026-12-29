@@ -317,3 +317,30 @@ export async function approveSupabaseProjectSpec(projectId: string): Promise<Sup
   if (!rows[0]) throw new SupabaseGatewayError(409, "Generate a PRD before approving it");
   return rows[0];
 }
+
+
+export interface SupabaseProjectJobRow {
+  id: string;
+  status: string;
+  progress_percent: number;
+  current_step_message: string;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export async function listSupabaseProjectJobs(
+  token: string,
+  projectId: string,
+): Promise<SupabaseProjectJobRow[]> {
+  const { url, anonKey } = getConfig();
+  const query = new URLSearchParams({
+    select: "id,status,progress_percent,current_step_message,last_error,created_at,updated_at",
+    project_id: `eq.${projectId}`,
+    order: "created_at.desc",
+    limit: "10",
+  });
+  return requestJson(
+    url, anonKey, token, `/rest/v1/motaweri_jobs?${query.toString()}`,
+  );
+}
