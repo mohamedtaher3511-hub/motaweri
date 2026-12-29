@@ -1686,93 +1686,27 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
     const token = getSupabaseBearer(req, res);
     if (!token) return;
     try {
-      const identity = await authenticateSupabaseToken(token);
-      const projects = await listSupabaseProjects(token);
-      const project = projects.find((item) => item.id === req.params.projectId);
-      if (!project) return res.status(404).json({ error: 'Project not found' });
-      if (project.assigned_to_role === 'VIP_CLIENT' && (!project.quote || project.quote.approved !== true)) {
-        return res.status(409).json({ error: 'Owner-issued VIP quote approval is required before source generation' });
+      // The API is now only an authenticated proxy. BANJAR generation runs in
+      // the durable Supabase queue and a short-lived GitHub Actions worker.
+      await authenticateSupabaseToken(token);
+      const supabaseUrl = process.env.SUPABASE_URL?.trim().replace(/\/+$/, '');
+      const anonKey = process.env.SUPABASE_ANON_KEY?.trim();
+      if (!supabaseUrl || !anonKey) {
+        throw new SupabaseGatewayError(503, 'Supabase Edge Function configuration is missing');
       }
-      if (!process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || !process.env.SUPABASE_URL?.trim()) {
-        throw new SupabaseGatewayError(503, 'Server-side Supabase storage is not configured');
-      }
-      const savedSpec = await getSupabaseProjectSpec(project.id);
-      if (!savedSpec || savedSpec.status !== 'APPROVED') {
-        throw new SupabaseGatewayError(409, 'Approve the BANJAR PRD before generating source files');
-      }
-
-      const generated = await BanjarAgent.generateFiles(
-        savedSpec.spec as unknown as ProjectSpec,
-        savedSpec.answers,
-      );
-      const archive = createSourceTarGzip(generated.files);
-      if (archive.length > 50 * 1024 * 1024) {
-        throw new SupabaseGatewayError(413, 'Generated source archive exceeds the 50 MB build limit');
-      }
-      const sourceSha256 = crypto.createHash('sha256').update(archive).digest('hex');
-      const storagePath = `${identity.id}/${project.id}/source-${Date.now()}.tar.gz`;
-      const storageUrl = process.env.SUPABASE_URL!.trim().replace(/\/+$/, '');
-      const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY!.trim();
-      const encodedPath = storagePath.split('/').map(encodeURIComponent).join('/');
-      const archiveBody = new ArrayBuffer(archive.length);
-      new Uint8Array(archiveBody).set(archive);
-      const uploadResponse = await fetch(
-        `${storageUrl}/storage/v1/object/motaweri-private/${encodedPath}`,
-        {
-          method: 'POST',
-          headers: {
-            apikey: serviceKey,
-            Authorization: `Bearer ${serviceKey}`,
-            'Content-Type': 'application/gzip',
-            'x-upsert': 'false',
-          },
-          body: archiveBody,
+      const response = await fetch(`${supabaseUrl}/functions/v1/enqueue-generation`, {
+        method: 'POST',
+        headers: {
+          apikey: anonKey,
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
         },
-      );
-      if (!uploadResponse.ok) {
-        throw new SupabaseGatewayError(502, 'Could not upload generated source archive to private storage');
-      }
-
-      let job: Awaited<ReturnType<typeof enqueueSupabaseBuild>>;
-      try {
-        job = await enqueueSupabaseBuild(token, {
-          projectId: project.id,
-          platform: project.platform,
-          sourceArchivePath: storagePath,
-          sourceSha256,
-        });
-      } catch (enqueueError) {
-        await fetch(`${storageUrl}/storage/v1/object/motaweri-private`, {
-          method: 'DELETE',
-          headers: {
-            apikey: serviceKey,
-            Authorization: `Bearer ${serviceKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ prefixes: [storagePath] }),
-        }).catch(() => undefined);
-        throw enqueueError;
-      }
-
-      const message = await createSupabaseBanjarMessage(
-        project.id,
-        `اكتمل توليد ملفات المصدر ورفعها إلى التخزين الخاص. حالة مهمة البناء: ${job.status}. ${job.message}`,
-        {
-          type: 'SOURCE_GENERATED_AND_QUEUED',
-          jobId: job.jobId,
-          sourceSha256,
-          fileCount: generated.files.length,
-          generationOrigin: generated.metadata.origin,
-          generationModel: generated.metadata.model,
-          fallbackUsed: generated.metadata.fallbackUsed,
-        },
-      );
-      return res.status(202).json({
-        job,
-        source: { sha256: sourceSha256, fileCount: generated.files.length },
-        generation: generated.metadata,
-        message: mapSupabaseMessage(message),
+        body: JSON.stringify({ projectId: req.params.projectId }),
       });
+      const raw = await response.text();
+      let payload: Record<string, unknown> = {};
+      try { payload = raw ? JSON.parse(raw) as Record<string, unknown> : {}; } catch { payload = {}; }
+      return res.status(response.status).json(payload);
     } catch (err) {
       return sendSupabaseError(res, err);
     }
