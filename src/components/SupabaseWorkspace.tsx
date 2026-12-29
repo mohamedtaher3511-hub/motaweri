@@ -398,7 +398,7 @@ export const SupabaseWorkspace: React.FC = () => {
             {selected.assignedToRole === 'VIP_CLIENT' && <div className="border-b border-slate-800 bg-slate-950/60 p-4 space-y-3">
               <h3 className="font-bold text-amber-300">عرض سعر مشروع VIP</h3>
               {selected.quote ? <div className="rounded-xl border border-slate-700 p-3">
-                <p className="text-lg font-black">${selected.quote.amountUsd.toLocaleString()}} USD</p>
+                <p className="text-lg font-black">${selected.quote.amountUsd.toLocaleString()} USD</p>
                 <p className="mt-1 text-sm text-slate-300">{selected.quote.featuresSummary}</p>
                 <p className="mt-2 text-xs text-slate-400">الحالة: {selected.quote.approved ? 'تمت الموافقة' : 'بانتظار موافقة العميل'}</p>
                 {identity.role === 'VIP_CLIENT' && !selected.quote.approved && <button type="button" disabled={busy} onClick={() => void approveVipQuote()}
