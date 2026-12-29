@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 45
     env:
       NODE_ENV: production
-      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_URL: https://jakicrnfevoaeubhwsvt.supabase.co
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       MOTAWERI_GITHUB_TOKEN: ${{ secrets.MOTAWERI_GITHUB_TOKEN }}
