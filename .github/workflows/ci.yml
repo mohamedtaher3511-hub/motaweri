@@ -41,7 +41,9 @@ jobs:
         run: npm run build
 
       - name: 6. Validate shell helper syntax
-        run: bash -n scripts/self-hosted.sh
+        run: |
+          bash -n scripts/self-hosted.sh
+          bash -n scripts/deploy-supabase.sh
 
       - name: 7. Run full verification suite (incl. Phase 3.1 & APK signing report)
         run: npm run test:phase2
