@@ -11,6 +11,7 @@ const projectCreation = read("supabase/migrations/20261229000400_secure_project_
 const atomicEnqueue = read("supabase/migrations/20261229000500_atomic_build_enqueue.sql");
 const trialRead = read("supabase/migrations/20261229000600_trial_usage_read_rpc.sql");
 const workerCallbacks = read("supabase/migrations/20261229000700_worker_callbacks.sql");
+const workerClaims = read("supabase/migrations/20261229000800_worker_platform_claims.sql");
 const enqueue = read("supabase/functions/enqueue-build/index.ts");
 const createProject = read("supabase/functions/create-project/index.ts");
 const gateway = read("src/server/supabaseGateway.ts");
@@ -27,7 +28,7 @@ const pairedDollarQuotes = (source: string) =>
   (source.match(/as \$\$/g) || []).length === (source.match(/^\$\$;$/gm) || []).length;
 
 check("all database functions use paired PostgreSQL dollar quotes",
-  [initial, hardening, rolePolicy, projectCreation, atomicEnqueue, trialRead, workerCallbacks].every(pairedDollarQuotes));
+  [initial, hardening, rolePolicy, projectCreation, atomicEnqueue, trialRead, workerCallbacks, workerClaims].every(pairedDollarQuotes));
 check("tenant tables have RLS enabled",
   ["motaweri_profiles", "motaweri_projects", "motaweri_jobs", "motaweri_messages", "motaweri_artifacts"]
     .every((table) => initial.includes(`alter table public.${table} enable row level security`)));
@@ -35,6 +36,11 @@ check("worker claim is atomic and skips locked jobs",
   initial.includes("for update skip locked") && initial.includes("motaweri_claim_next_job"));
 check("raw lease token is hashed before persistence",
   initial.includes("digest(raw_token, 'sha256')") && initial.includes("lease_token_hash"));
+check("worker claim RPC filters jobs by supported platforms",
+  workerClaims.includes("drop function if exists public.motaweri_claim_next_job(text)")
+  && workerClaims.includes("p_platforms text[]")
+  && workerClaims.includes("payload->>'platform' = any(p_platforms)")
+  && supabaseWorker.includes("p_platforms: capabilities.supportedPlatforms"));
 check("worker progress, completion, and failure RPCs validate the active lease",
   workerCallbacks.includes("lease_token_hash = encode(digest(p_lease_token, 'sha256'), 'hex')")
   && workerCallbacks.includes("lease_expires_at > now()")
