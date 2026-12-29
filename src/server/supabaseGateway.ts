@@ -239,7 +239,7 @@ export interface SupabaseProjectSpecRow {
 }
 
 async function supabaseAdminRequest<T>(route: string, init: RequestInit = {}): Promise<T> {
-  const url = process.env.SUPABASE_URL?.trim().replace(/\\/+$/, "");
+  const url = process.env.SUPABASE_URL?.trim().replace(/\/+$/, "");
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
   if (!url || !serviceKey) {
     throw new SupabaseGatewayError(503, "Trusted Supabase server access is not configured");
