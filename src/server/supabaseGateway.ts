@@ -319,6 +319,23 @@ export async function approveSupabaseProjectSpec(projectId: string): Promise<Sup
 }
 
 
+export async function setSupabaseProjectQuote(
+  projectId: string,
+  quote: { amountUsd: number; approved: boolean; featuresSummary: string },
+): Promise<SupabaseProjectRow> {
+  const query = new URLSearchParams({ id: `eq.${projectId}`, assigned_to_role: "eq.VIP_CLIENT", select: "*" });
+  const rows = await supabaseAdminRequest<SupabaseProjectRow[]>(
+    `/rest/v1/motaweri_projects?${query.toString()}`,
+    {
+      method: "PATCH",
+      headers: { Prefer: "return=representation" },
+      body: JSON.stringify({ quote }),
+    },
+  );
+  if (!rows[0]) throw new SupabaseGatewayError(404, "VIP project was not found");
+  return rows[0];
+}
+
 export interface SupabaseProjectJobRow {
   id: string;
   status: string;
