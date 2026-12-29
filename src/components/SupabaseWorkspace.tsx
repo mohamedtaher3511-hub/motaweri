@@ -287,6 +287,23 @@ export const SupabaseWorkspace: React.FC = () => {
     } finally { setBusy(false); }
   };
 
+  const changeJobState = async (action: 'pause' | 'resume') => {
+    if (!selected || !jobs[0]) return;
+    setBusy(true); setError('');
+    try {
+      const result = await api<{ jobId: string; status: string }>(
+        `/api/v2/projects/${encodeURIComponent(selected.id)}/jobs/${encodeURIComponent(jobs[0].id)}/${action}`,
+        { method: 'POST' },
+      );
+      setJobs((items) => items.map((job, index) => index === 0
+        ? { ...job, status: result.status, current_step_message: action === 'pause'
+          ? 'تم إيقاف المهمة مؤقتاً قبل بدء العامل' : 'أُعيدت المهمة إلى قائمة البناء' }
+        : job));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'تعذر تغيير حالة المهمة');
+    } finally { setBusy(false); }
+  };
+
   const downloadArtifact = async (artifactId: string) => {
     if (!selected) return;
     setBusy(true); setError('');
@@ -353,6 +370,10 @@ export const SupabaseWorkspace: React.FC = () => {
                 <div className="h-full rounded-full bg-amber-500 transition-all" style={{ width: `${Math.max(0, Math.min(100, jobs[0].progress_percent))}%` }}/>
               </div>
               <p className="mt-2 text-xs text-slate-400">{jobs[0].last_error || jobs[0].current_step_message}</p>
+              {jobs[0].status === 'BUILD_QUEUED' && <button type="button" disabled={busy} onClick={() => void changeJobState('pause')}
+                className="mt-2 rounded-lg bg-slate-700 px-3 py-2 text-xs font-bold disabled:opacity-50">إيقاف مؤقت للمهمة</button>}
+              {jobs[0].status === 'PAUSED' && <button type="button" disabled={busy} onClick={() => void changeJobState('resume')}
+                className="mt-2 rounded-lg bg-sky-700 px-3 py-2 text-xs font-bold disabled:opacity-50">استئناف المهمة</button>}
             </div>}
             {artifacts.length > 0 && <div className="border-b border-slate-800 p-4">
               <h3 className="mb-3 font-bold text-emerald-300">ملفات التسليم والتحقق</h3>
