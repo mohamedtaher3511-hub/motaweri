@@ -34,6 +34,7 @@ import {
 import {
   authenticateSupabaseToken,
   createSupabaseMessage,
+  createSupabaseBanjarMessage,
   createSupabaseProject,
   enqueueSupabaseBuild,
   listSupabaseMessages,
@@ -1532,8 +1533,33 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
       if (!projects.some((project) => project.id === req.params.projectId)) {
         return res.status(404).json({ error: 'Project not found' });
       }
+      const project = projects.find((item) => item.id === req.params.projectId)!;
       const message = await createSupabaseMessage(token, identity, req.params.projectId, body);
-      return res.status(201).json(mapSupabaseMessage(message));
+
+      // BANJAR begins a real consultation on every client message. Replies are
+      // generated server-side and persisted with service-role credentials only.
+      // If admin persistence is not configured, do not fabricate a BANJAR reply.
+      const consultation = await BanjarAgent.generateConsultationQuestions(
+        `${project.title}: ${project.description}\nرسالة العميل: ${body}`,
+        project.platform,
+      );
+      const questionsText = consultation.questions
+        .map((question, index) => `${index + 1}. ${question.question}\n${question.options.map((option) => `   • ${option}`).join("\n")}`)
+        .join("\n\n");
+      const banjarMessage = await createSupabaseBanjarMessage(
+        req.params.projectId,
+        `أنا بَنْجَر. لن أبدأ البناء قبل اكتمال المتطلبات واعتماد وثيقة PRD. أحتاج توضيح النقاط التالية:\n\n${questionsText}`,
+        {
+          type: "CONSULTATION_QUESTIONS",
+          origin: consultation.origin,
+          model: consultation.model,
+          questions: consultation.questions,
+        },
+      );
+      return res.status(201).json({
+        message: mapSupabaseMessage(message),
+        banjar: mapSupabaseMessage(banjarMessage),
+      });
     } catch (err) {
       return sendSupabaseError(res, err);
     }
