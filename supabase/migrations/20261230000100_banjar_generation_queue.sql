@@ -95,7 +95,12 @@ begin
   for update;
 
   if found then
-    if existing_task.status = 'SOURCE_READY' then
+    -- Return the existing durable task so the Edge Function can retry a lost
+    -- GitHub dispatch without creating duplicate generation work.
+    if existing_task.status = 'SOURCE_READY'
+      or existing_task.status = 'GENERATION_QUEUED'
+      or (existing_task.status = 'GENERATING'
+        and (existing_task.lease_expires_at is null or existing_task.lease_expires_at <= now())) then
       return existing_task.id;
     end if;
     raise exception 'Project already has an active generation task' using errcode = '23505';
