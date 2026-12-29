@@ -47,6 +47,7 @@ import {
   listSupabaseProjectJobs,
   listSupabaseProjectArtifacts,
   setSupabaseJobQueueState,
+  setSupabaseProjectQuote,
   listSupabaseProjects,
   SupabaseGatewayError,
   SupabaseIdentity,
@@ -1533,6 +1534,57 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
         platform: platform as PlatformType,
       });
       return res.status(201).json(mapSupabaseProject(project));
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.post('/api/v2/projects/:projectId/quote', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    try {
+      const identity = await authenticateSupabaseToken(token);
+      if (identity.role !== 'OWNER') return res.status(403).json({ error: 'Owner privileges required to issue a VIP quote' });
+      const projects = await listSupabaseProjects(token);
+      const project = projects.find((item) => item.id === req.params.projectId);
+      if (!project || project.assigned_to_role !== 'VIP_CLIENT') {
+        return res.status(404).json({ error: 'VIP project not found' });
+      }
+      const amountUsd = Number(req.body?.amountUsd);
+      const featuresSummary = typeof req.body?.featuresSummary === 'string' ? req.body.featuresSummary.trim() : '';
+      if (!Number.isFinite(amountUsd) || amountUsd <= 0 || amountUsd > 100000
+        || featuresSummary.length < 10 || featuresSummary.length > 1000) {
+        return res.status(400).json({ error: 'A quote amount between 1 and 100000 USD and a 10-1000 character scope summary are required' });
+      }
+      const updated = await setSupabaseProjectQuote(project.id, { amountUsd, approved: false, featuresSummary });
+      const message = await createSupabaseBanjarMessage(project.id,
+        `أصدر المالك عرض سعر للمشروع بقيمة ${amountUsd}. راجع نطاق العمل ووافق عليه قبل بدء التنفيذ.`,
+        { type: 'VIP_QUOTE_ISSUED', amountUsd });
+      return res.status(200).json({ project: mapSupabaseProject(updated), message: mapSupabaseMessage(message) });
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.post('/api/v2/projects/:projectId/quote/approve', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    try {
+      const identity = await authenticateSupabaseToken(token);
+      if (identity.role !== 'VIP_CLIENT') return res.status(403).json({ error: 'Only the VIP project owner can approve this quote' });
+      const projects = await listSupabaseProjects(token);
+      const project = projects.find((item) => item.id === req.params.projectId);
+      if (!project || project.owner_id !== identity.id || project.assigned_to_role !== 'VIP_CLIENT') {
+        return res.status(404).json({ error: 'VIP project not found' });
+      }
+      if (!project.quote || project.quote.amountUsd <= 0) {
+        return res.status(409).json({ error: 'The owner has not issued a quote yet' });
+      }
+      if (project.quote.approved) return res.status(409).json({ error: 'This quote has already been approved' });
+      const updated = await setSupabaseProjectQuote(project.id, { ...project.quote, approved: true });
+      const message = await createSupabaseMessage(token, identity, project.id,
+        `وافقت على عرض السعر (${project.quote.amountUsd}) ونطاق العمل المحدد. يمكن الآن استكمال وثيقة PRD.`);
+      return res.json({ project: mapSupabaseProject(updated), message: mapSupabaseMessage(message) });
     } catch (err) {
       return sendSupabaseError(res, err);
     }
