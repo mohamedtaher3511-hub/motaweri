@@ -37,6 +37,7 @@ import {
   authenticateSupabaseToken,
   createSupabaseMessage,
   createSupabaseBanjarMessage,
+  createSupabaseArtifactSignedUrl,
   getSupabaseProjectSpec,
   saveSupabaseProjectSpec,
   approveSupabaseProjectSpec,
@@ -44,6 +45,7 @@ import {
   enqueueSupabaseBuild,
   listSupabaseMessages,
   listSupabaseProjectJobs,
+  listSupabaseProjectArtifacts,
   listSupabaseProjects,
   SupabaseGatewayError,
   SupabaseIdentity,
@@ -1743,6 +1745,42 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
         sourceSha256,
       });
       return res.status(202).json(result);
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.get('/api/v2/projects/:projectId/artifacts', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    try {
+      await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      if (!projects.some((project) => project.id === req.params.projectId)) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      const artifacts = await listSupabaseProjectArtifacts(token, req.params.projectId);
+      return res.json(artifacts);
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.get('/api/v2/projects/:projectId/artifacts/:artifactId/download', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    try {
+      await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      if (!projects.some((project) => project.id === req.params.projectId)) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      const artifacts = await listSupabaseProjectArtifacts(token, req.params.projectId);
+      const artifact = artifacts.find((item) => item.id === req.params.artifactId);
+      if (!artifact) return res.status(404).json({ error: 'Artifact not found' });
+      if (!artifact.verified) return res.status(409).json({ error: 'Artifact has not passed verification' });
+      const url = await createSupabaseArtifactSignedUrl(artifact.storage_path);
+      return res.json({ url, expiresInSeconds: 300, fileName: artifact.file_name });
     } catch (err) {
       return sendSupabaseError(res, err);
     }
