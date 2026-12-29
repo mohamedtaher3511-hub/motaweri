@@ -55,6 +55,8 @@ export const SupabaseWorkspace: React.FC = () => {
   const [messageText, setMessageText] = useState('');
   const [prdAnswers, setPrdAnswers] = useState('');
   const [buildStatus, setBuildStatus] = useState('');
+  const [quoteAmount, setQuoteAmount] = useState('');
+  const [quoteSummary, setQuoteSummary] = useState('');
   const [projectSpec, setProjectSpec] = useState<{
     spec: ProjectSpec;
     status: 'PRD_READY' | 'APPROVED';
@@ -236,6 +238,38 @@ export const SupabaseWorkspace: React.FC = () => {
     finally { setBusy(false); }
   };
 
+  const issueVipQuote = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!selected) return;
+    setBusy(true); setError('');
+    try {
+      const result = await api<{ project: Project; message: ChatMessage }>(
+        `/api/v2/projects/${encodeURIComponent(selected.id)}/quote`,
+        { method: 'POST', body: JSON.stringify({ amountUsd: Number(quoteAmount), featuresSummary: quoteSummary }) },
+      );
+      setProjects((items) => items.map((item) => item.id === result.project.id ? result.project : item));
+      setSelected(result.project);
+      setMessages((items) => [...items, result.message]);
+      setNotice('تم إرسال عرض السعر إلى عميل VIP للمراجعة والموافقة.');
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'تعذر إصدار عرض السعر'); }
+    finally { setBusy(false); }
+  };
+
+  const approveVipQuote = async () => {
+    if (!selected) return;
+    setBusy(true); setError('');
+    try {
+      const result = await api<{ project: Project; message: ChatMessage }>(
+        `/api/v2/projects/${encodeURIComponent(selected.id)}/quote/approve`, { method: 'POST' },
+      );
+      setProjects((items) => items.map((item) => item.id === result.project.id ? result.project : item));
+      setSelected(result.project);
+      setMessages((items) => [...items, result.message]);
+      setNotice('تم اعتماد عرض السعر. يمكنك الآن استكمال PRD.');
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'تعذر اعتماد عرض السعر'); }
+    finally { setBusy(false); }
+  };
+
   const generatePrd = async () => {
     if (!selected || !prdAnswers.trim()) return;
     setBusy(true); setError('');
@@ -361,6 +395,21 @@ export const SupabaseWorkspace: React.FC = () => {
         </aside>
         <section className="flex min-h-[65vh] flex-col rounded-2xl border border-slate-800 bg-slate-900">
           {selected ? <><div className="border-b border-slate-800 p-4"><h2 className="font-bold text-lg">{selected.title}</h2><p className="text-sm text-slate-400">{selected.description}</p></div><div className="flex-1 space-y-3 overflow-y-auto p-4">{messages.map((message) => <div key={message.id} className={`max-w-[85%] rounded-2xl p-3 ${message.sender === 'USER' ? 'mr-auto bg-sky-950/70' : 'ml-auto bg-slate-800'}`}><p className="mb-1 text-xs text-amber-300">{message.sender}</p><p className="whitespace-pre-wrap text-sm">{message.text}</p></div>)}{messages.length === 0 && <p className="text-center text-sm text-slate-500">ابدأ المحادثة بإرسال متطلبات مشروعك.</p>}</div>
+            {selected.assignedToRole === 'VIP_CLIENT' && <div className="border-b border-slate-800 bg-slate-950/60 p-4 space-y-3">
+              <h3 className="font-bold text-amber-300">عرض سعر مشروع VIP</h3>
+              {selected.quote ? <div className="rounded-xl border border-slate-700 p-3">
+                <p className="text-lg font-black">${selected.quote.amountUsd.toLocaleString()}} USD</p>
+                <p className="mt-1 text-sm text-slate-300">{selected.quote.featuresSummary}</p>
+                <p className="mt-2 text-xs text-slate-400">الحالة: {selected.quote.approved ? 'تمت الموافقة' : 'بانتظار موافقة العميل'}</p>
+                {identity.role === 'VIP_CLIENT' && !selected.quote.approved && <button type="button" disabled={busy} onClick={() => void approveVipQuote()}
+                  className="mt-3 w-full rounded-xl bg-emerald-700 p-3 font-bold disabled:opacity-50">الموافقة على عرض السعر</button>}
+              </div> : <p className="text-sm text-slate-400">لم يصدر المالك عرض السعر بعد؛ لن يبدأ البناء قبل تحديد السعر وموافقتك.</p>}
+              {identity.role === 'OWNER' && (!selected.quote || !selected.quote.approved) && <form onSubmit={issueVipQuote} className="space-y-2 rounded-xl border border-slate-700 p-3">
+                <label className="block text-sm">السعر بالدولار<input required type="number" min="1" max="100000" step="1" value={quoteAmount} onChange={(e) => setQuoteAmount(e.target.value)} className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 p-2"/></label>
+                <label className="block text-sm">نطاق العمل والمميزات<textarea required minLength={10} maxLength={1000} rows={3} value={quoteSummary} onChange={(e) => setQuoteSummary(e.target.value)} className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 p-2"/></label>
+                <button disabled={busy} className="w-full rounded-xl bg-amber-500 p-3 font-bold text-slate-950 disabled:opacity-50">إرسال عرض السعر للعميل</button>
+              </form>}
+            </div>}
             {jobs[0] && <div className="border-b border-slate-800 bg-slate-950/60 p-4">
               <div className="mb-2 flex items-center justify-between gap-2 text-sm">
                 <b>حالة البناء: {jobs[0].status}</b>
