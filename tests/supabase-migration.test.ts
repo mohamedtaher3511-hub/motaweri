@@ -257,9 +257,9 @@ check("private artifact links expire after five minutes and stay server-signed",
   gateway.includes("/storage/v1/object/sign/motaweri-private/")
   && gateway.includes("expiresIn: 300")
   && gateway.includes("SUPABASE_SERVICE_ROLE_KEY"));
-check("workspace lists verified artifacts and downloads them through the authenticated API",
-  supabaseUi.includes("/artifacts")
-  && supabaseUi.includes("/download")
+check("workspace lists verified artifacts and downloads them through the authenticated Edge Function",
+  supabaseUi.includes("workspaceEndpoint('artifacts', selected.id)")
+  && supabaseUi.includes("action: 'artifact-download'")
   && supabaseUi.includes("artifact.verified")
   && supabaseUi.includes("ملفات التسليم والتحقق"));
 
