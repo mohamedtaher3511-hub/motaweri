@@ -35,7 +35,7 @@ begin
     or length(trim(coalesce(p_description, ''))) not between 1 and 10000 then
     raise exception 'A valid title and description are required' using errcode = '22023';
   end if;
-  if p_platform not in ('ANDROID', 'WEBSITE') then
+  if p_platform is null or p_platform not in ('ANDROID', 'WEBSITE') then
     raise exception 'Unsupported project platform' using errcode = '22023';
   end if;
 
