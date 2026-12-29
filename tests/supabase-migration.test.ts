@@ -299,7 +299,8 @@ check("BANJAR generation enqueue derives ownership, approved PRD, and VIP quote 
   banjarGeneration.includes("caller_id uuid := auth.uid()")
   && banjarGeneration.includes("target.assigned_to_role = 'VIP_CLIENT'")
   && banjarGeneration.includes("status = 'APPROVED'")
-  && banjarGeneration.includes("motaweri_enqueue_generation"));
+  && banjarGeneration.includes("motaweri_enqueue_generation")
+  && banjarGeneration.includes("or existing_task.status = 'GENERATION_QUEUED'"));
 check("BANJAR generation claims are atomic and store only hashed lease tokens",
   banjarGeneration.includes("for update skip locked")
   && banjarGeneration.includes("digest(raw_token, 'sha256')")
