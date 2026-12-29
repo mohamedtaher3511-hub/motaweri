@@ -1653,7 +1653,7 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
       }
       const sourceSha256 = crypto.createHash('sha256').update(archive).digest('hex');
       const storagePath = `${identity.id}/${project.id}/source-${Date.now()}.tar.gz`;
-      const storageUrl = process.env.SUPABASE_URL!.trim().replace(/\\/+$/, '');
+      const storageUrl = process.env.SUPABASE_URL!.trim().replace(/\/+$/, '');
       const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY!.trim();
       const encodedPath = storagePath.split('/').map(encodeURIComponent).join('/');
       const uploadResponse = await fetch(
