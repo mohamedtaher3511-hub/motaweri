@@ -2,7 +2,7 @@
 
 ## Status
 
-This branch contains the Supabase schema and security migrations, authenticated project/build Edge Functions, a GitHub-hosted queue worker workflow, and a Supabase-authenticated workspace. The workspace supports consultation, persisted BANJAR replies, PRD generation/review, explicit approval, server-side source generation, private archive upload, durable build enqueue, and authenticated build-progress polling. The enqueue Edge Function rejects builds without an approved PRD. This is still not a production launch: migrations have not been applied to a live Supabase project in this task, live credentials/worker dispatch have not been exercised, and legacy identity/data migration remains outstanding. The legacy file-backed API remains alongside the Supabase `/api/v2` routes.
+This branch contains the Supabase schema and security migrations, authenticated project/build Edge Functions, a GitHub-hosted queue worker workflow, and a Supabase-authenticated workspace. The workspace supports consultation, persisted BANJAR replies, PRD generation/review, explicit approval, server-side source generation, private archive upload, durable build enqueue, and authenticated build-progress polling, verified artifact listing, and five-minute private download links. The enqueue Edge Function rejects builds without an approved PRD. This is still not a production launch: migrations have not been applied to a live Supabase project in this task, live credentials/worker dispatch have not been exercised, and legacy identity/data migration remains outstanding. The legacy file-backed API remains alongside the Supabase `/api/v2` routes.
 
 ## Target flow
 
@@ -54,8 +54,8 @@ The hosted worker runs until the durable queue is idle or the GitHub Actions job
 
 - Migrate identity first: the current Express app uses custom `UserAccount` IDs and `SESSION_SECRET` tokens, while Supabase tables require `auth.users` UUIDs and Supabase JWTs. Define and test an explicit account-link/migration path before routing existing users to Supabase; do not silently create duplicate accounts or reset owner/VIP roles.
 - Replace the Express JSON-file store with a typed Supabase repository adapter while preserving the existing API contracts.
-- Source archives now upload to the private Storage bucket after PRD approval. Finish artifact registration/download UI and ensure all user-facing artifact links are short-lived and ownership-checked.
-- Add authenticated endpoints and UI for pause/resume, verified artifact registration/download, and owner-only role/quote management. Live progress polling is now wired to the RLS-protected jobs table. Add a verified account-linking/migration path before moving existing legacy users.
+- Source archives upload to the private Storage bucket after PRD approval. Artifact listing is tenant-scoped and downloads require `verified = true`, with short-lived signed URLs generated server-side.
+- Add authenticated endpoints and UI for pause/resume and owner-only role/quote management. Live progress polling is wired to the RLS-protected jobs table; verified artifacts are listed and downloaded through five-minute server-signed links. Add a verified account-linking/migration path before moving existing legacy users.
 - Exercise the repository-dispatch GitHub Actions worker against a live Supabase project, and verify Android/web artifacts, progress callbacks, and retry behavior end to end.
 - Add integration tests against a real Supabase project for RLS (client A cannot read client B), owner/VIP permissions, one-time trial enforcement under concurrent requests, lease expiry/retry, artifact hashes, and disconnect/reconnect behavior. The current `test:supabase` suite is static source validation, not a live database test.
 - Keep Gemini and GitHub credentials server-side. Never put Supabase service-role keys, Gemini keys, or GitHub tokens in the browser bundle or APK.
