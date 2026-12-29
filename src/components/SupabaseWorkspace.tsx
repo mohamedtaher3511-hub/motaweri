@@ -5,6 +5,15 @@ import type { UserAccount, Project, ChatMessage, PlatformType, ProjectSpec } fro
 interface PublicAuthConfig { enabled: boolean; url?: string; anonKey?: string }
 interface Session { access_token: string; refresh_token?: string; user: { id: string; email?: string; user_metadata?: { name?: string } } }
 interface Identity extends UserAccount { email: string }
+interface ProjectJobStatus {
+  id: string;
+  status: string;
+  progress_percent: number;
+  current_step_message: string;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
 
 const SESSION_KEY = 'motaweri.supabase.session.v1';
 
@@ -21,6 +30,7 @@ export const SupabaseWorkspace: React.FC = () => {
   const [projects, setProjects] = useState<Project[]>([]);
   const [selected, setSelected] = useState<Project | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [jobs, setJobs] = useState<ProjectJobStatus[]>([]);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -102,6 +112,24 @@ export const SupabaseWorkspace: React.FC = () => {
       } : null); })
       .catch((reason) => { if (active) setError(reason instanceof Error ? reason.message : 'تعذر تحميل وثيقة PRD'); });
     return () => { active = false; };
+  }, [api, selected?.id, session?.access_token]);
+
+  useEffect(() => {
+    if (!session || !selected) { setJobs([]); return; }
+    let active = true;
+    const loadJobs = async () => {
+      try {
+        const rows = await api<ProjectJobStatus[]>(
+          `/api/v2/projects/${encodeURIComponent(selected.id)}/jobs`,
+        );
+        if (active) setJobs(rows);
+      } catch (reason) {
+        if (active) setError(reason instanceof Error ? reason.message : 'تعذر تحميل تقدم البناء');
+      }
+    };
+    void loadJobs();
+    const interval = window.setInterval(() => void loadJobs(), 5000);
+    return () => { active = false; window.clearInterval(interval); };
   }, [api, selected?.id, session?.access_token]);
 
   useEffect(() => {
@@ -232,7 +260,7 @@ export const SupabaseWorkspace: React.FC = () => {
 
   const signOut = () => {
     localStorage.removeItem(SESSION_KEY);
-    setSession(null); setIdentity(null); setProjects([]); setSelected(null); setMessages([]); setProjectSpec(null);
+    setSession(null); setIdentity(null); setProjects([]); setSelected(null); setMessages([]); setJobs([]); setProjectSpec(null);
     setNotice('تم تسجيل الخروج من هذا الجهاز.');
   };
 
@@ -274,6 +302,16 @@ export const SupabaseWorkspace: React.FC = () => {
         </aside>
         <section className="flex min-h-[65vh] flex-col rounded-2xl border border-slate-800 bg-slate-900">
           {selected ? <><div className="border-b border-slate-800 p-4"><h2 className="font-bold text-lg">{selected.title}</h2><p className="text-sm text-slate-400">{selected.description}</p></div><div className="flex-1 space-y-3 overflow-y-auto p-4">{messages.map((message) => <div key={message.id} className={`max-w-[85%] rounded-2xl p-3 ${message.sender === 'USER' ? 'mr-auto bg-sky-950/70' : 'ml-auto bg-slate-800'}`}><p className="mb-1 text-xs text-amber-300">{message.sender}</p><p className="whitespace-pre-wrap text-sm">{message.text}</p></div>)}{messages.length === 0 && <p className="text-center text-sm text-slate-500">ابدأ المحادثة بإرسال متطلبات مشروعك.</p>}</div>
+            {jobs[0] && <div className="border-b border-slate-800 bg-slate-950/60 p-4">
+              <div className="mb-2 flex items-center justify-between gap-2 text-sm">
+                <b>حالة البناء: {jobs[0].status}</b>
+                <span className="text-amber-300 tabular-nums">{jobs[0].progress_percent}%</span>
+              </div>
+              <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+                <div className="h-full rounded-full bg-amber-500 transition-all" style={{ width: `${Math.max(0, Math.min(100, jobs[0].progress_percent))}%` }}/>
+              </div>
+              <p className="mt-2 text-xs text-slate-400">{jobs[0].last_error || jobs[0].current_step_message}</p>
+            </div>}
             <div className="border-t border-slate-800 p-4 space-y-3">
               <h3 className="font-bold text-amber-300">استكمال استشارة BANJAR</h3>
               <textarea value={prdAnswers} onChange={(e) => setPrdAnswers(e.target.value)} rows={3} maxLength={5000}
