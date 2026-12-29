@@ -1470,31 +1470,34 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
     }
   });
 
-  app.get('/api/v2/projects/:projectId/messages', async (req, res) => {
+  app.post('/api/v2/projects/:projectId/builds', async (req, res) => {
     const token = getSupabaseBearer(req, res);
     if (!token) return;
+    const platform = req.body?.platform;
+    const sourceArchivePath = typeof req.body?.sourceArchivePath === 'string'
+      ? req.body.sourceArchivePath.trim() : '';
+    const sourceSha256 = typeof req.body?.sourceSha256 === 'string'
+      ? req.body.sourceSha256.trim().toLowerCase() : '';
+    if (!['ANDROID', 'WEBSITE'].includes(String(platform))
+      || !/^[A-Za-z0-9._-]+\.tar\.gz$/.test(sourceArchivePath.split('/').pop() || '')
+      || !/^[a-f0-9]{64}$/.test(sourceSha256)) {
+      return res.status(400).json({ error: 'Valid platform, private source archive path, and SHA-256 are required' });
+    }
     try {
       await authenticateSupabaseToken(token);
-      const projects = await listSupabaseProjects(token);
-      if (!projects.some((project) => project.id === req.params.projectId)) {
-        return res.status(404).json({ error: 'Project not found' });
-      }
-      const messages = await listSupabaseMessages(token, req.params.projectId);
-      return res.json(messages.map(mapSupabaseMessage));
+      const result = await enqueueSupabaseBuild(token, {
+        projectId: req.params.projectId,
+        platform: platform as PlatformType,
+        sourceArchivePath,
+        sourceSha256,
+      });
+      return res.status(202).json(result);
     } catch (err) {
       return sendSupabaseError(res, err);
     }
   });
 
-  app.post('/api/v2/projects/:projectId/messages', async (req, res) => {
-    const token = getSupabaseBearer(req, res);
-    if (!token) return;
-    const body = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
-    if (!body) return res.status(400).json({ error: 'Message text is required' });
-    try {
-      const identity = await authenticateSupabaseToken(token);
-      const projects = await listSupabaseProjects(token);
-      if (!projects.some((project) => proje  app.get('/api/v2/projects/:projectId/messages', async (req, res) => {
+  app.get('/api/v2/projects/:projectId/messages', async (req, res) => {
     const token = getSupabaseBearer(req, res);
     if (!token) return;
     try {
