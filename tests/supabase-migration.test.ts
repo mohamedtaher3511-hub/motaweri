@@ -213,4 +213,15 @@ check("frontend exposes source generation only after PRD approval",
   && supabaseUi.includes("توليد ملفات المشروع وبدء البناء")
   && supabaseUi.includes("projectSpec?.status !== 'APPROVED'"));
 
+
+check("project job progress endpoint is tenant-authenticated and reads the RLS-protected queue",
+  serverApp.includes("/api/v2/projects/:projectId/jobs")
+  && gateway.includes("listSupabaseProjectJobs")
+  && gateway.includes("/rest/v1/motaweri_jobs?"));
+check("workspace polls and renders durable job progress",
+  supabaseUi.includes("/api/v2/projects/")
+  && supabaseUi.includes("/jobs")
+  && supabaseUi.includes("setInterval(() => void loadJobs(), 5000)")
+  && supabaseUi.includes("jobs[0].progress_percent"));
+
 process.stdout.write("Supabase migration and API checks completed.\n");
