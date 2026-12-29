@@ -33,6 +33,7 @@ export const SupabaseWorkspace: React.FC = () => {
   const [newPlatform, setNewPlatform] = useState<PlatformType>('ANDROID');
   const [messageText, setMessageText] = useState('');
   const [prdAnswers, setPrdAnswers] = useState('');
+  const [buildStatus, setBuildStatus] = useState('');
   const [projectSpec, setProjectSpec] = useState<{
     spec: ProjectSpec;
     status: 'PRD_READY' | 'APPROVED';
@@ -212,6 +213,23 @@ export const SupabaseWorkspace: React.FC = () => {
     finally { setBusy(false); }
   };
 
+  const generateAndBuild = async () => {
+    if (!selected || projectSpec?.status !== 'APPROVED') return;
+    setBusy(true); setError(''); setBuildStatus('');
+    try {
+      const result = await api<{
+        job: { jobId: string; status: string; message: string };
+        source: { sha256: string; fileCount: number };
+        generation: { origin: string; model: string; fallbackUsed: boolean };
+      }>(`/api/v2/projects/${encodeURIComponent(selected.id)}/source/build`, { method: 'POST' });
+      setBuildStatus(`المهمة ${result.job.jobId} · ${result.job.status} · ${result.source.fileCount} ملف مصدر`);
+      setNotice(result.job.message);
+      await loadWorkspace();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'تعذر بدء البناء');
+    } finally { setBusy(false); }
+  };
+
   const signOut = () => {
     localStorage.removeItem(SESSION_KEY);
     setSession(null); setIdentity(null); setProjects([]); setSelected(null); setMessages([]); setProjectSpec(null);
@@ -272,7 +290,12 @@ export const SupabaseWorkspace: React.FC = () => {
                 <p className="text-xs text-slate-500">مصدر التوليد: {projectSpec.spec.generationOrigin === 'fallback' ? 'قالب احتياطي' : 'AI'}</p>
                 {projectSpec.status === 'PRD_READY' && <button type="button" disabled={busy} onClick={() => void approvePrd()}
                   className="w-full rounded-xl bg-emerald-700 p-3 font-bold disabled:opacity-50">اعتماد وثيقة PRD</button>}
-                {projectSpec.status === 'APPROVED' && <p className="text-sm text-emerald-300">تم الاعتماد. لا يبدأ البناء قبل رفع أرشيف المصدر والتحقق منه.</p>}
+                {projectSpec.status === 'APPROVED' && <div className="space-y-2">
+                  <p className="text-sm text-emerald-300">تم اعتماد PRD. يمكنك الآن توليد ملفات المصدر وإرسالها إلى عامل البناء.</p>
+                  <button type="button" disabled={busy} onClick={() => void generateAndBuild()}
+                    className="w-full rounded-xl bg-emerald-600 p-3 font-bold text-white disabled:opacity-50">توليد ملفات المشروع وبدء البناء</button>
+                  {buildStatus && <p className="text-xs text-sky-300">{buildStatus}</p>}
+                </div>}
               </div>}
             </div>
             <form onSubmit={sendMessage} className="flex gap-2 border-t border-slate-800 p-3"><input value={messageText} onChange={(e) => setMessageText(e.target.value)} placeholder="اكتب رسالتك..." className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-slate-950 p-3 text-sm"/><button disabled={busy || !messageText.trim()} className="rounded-xl bg-amber-500 px-4 text-slate-950 disabled:opacity-50"><Send size={18}/></button></form></> : <div className="grid flex-1 place-items-center p-8 text-center"><div><Bot className="mx-auto mb-3 text-amber-400" size={42}/><h2 className="font-bold">مرحباً بك في مُطوّري</h2><p className="mt-2 text-sm text-slate-400">أنشئ مشروعك الأول من القائمة.</p></div></div>}
