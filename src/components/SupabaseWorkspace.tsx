@@ -91,6 +91,7 @@ export const SupabaseWorkspace: React.FC = () => {
       ...init,
       headers: {
         Authorization: `Bearer ${session.access_token}`,
+        apikey: config?.anonKey || '',
         ...(init.body ? { 'Content-Type': 'application/json' } : {}),
         ...(init.headers || {}),
       },
@@ -118,7 +119,7 @@ export const SupabaseWorkspace: React.FC = () => {
 
   useEffect(() => {
     let active = true;
-    void fetch('/api/v2/auth/config')
+    void fetch(workspaceEndpoint('config'))
       .then((response) => readJson<PublicAuthConfig>(response))
       .then((value) => { if (active) setConfig(value); })
       .catch((reason) => { if (active) setError(reason instanceof Error ? reason.message : 'تعذر تحميل إعدادات الدخول'); });
