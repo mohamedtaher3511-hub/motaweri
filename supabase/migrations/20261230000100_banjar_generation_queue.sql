@@ -131,6 +131,14 @@ begin
     raise exception 'service role required' using errcode = '42501';
   end if;
 
+  -- Recover expired leases before selecting new work. Exhausted tasks become terminal.
+  update public.motaweri_generation_tasks
+  set status = case when attempts < max_attempts then 'GENERATION_QUEUED' else 'FAILED' end,
+      lease_token_hash = null,
+      lease_expires_at = null,
+      last_error = coalesce(last_error, 'Generation worker lease expired')
+  where status = 'GENERATING' and lease_expires_at <= now();
+
   select * into claimed
   from public.motaweri_generation_tasks
   where status = 'GENERATION_QUEUED' and attempts < max_attempts
