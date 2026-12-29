@@ -10,13 +10,13 @@ for name in "${required[@]}"; do
   if [[ -z "${!name:-}" ]]; then missing+=("$name"); fi
 done
 if (("${#missing[@]}" > 0)); then
-  printf 'Missing required environment variables: %s\n' "${missing[*]}" >&2
+  printf 'Missing required environment variables: %s\\n' "${missing[*]}" >&2
   exit 2
 fi
 
 for cmd in supabase gh; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
-    printf 'Required CLI not found: %s\n' "$cmd" >&2
+    printf 'Required CLI not found: %s\\n' "$cmd" >&2
     exit 2
   fi
 done
@@ -41,11 +41,14 @@ echo "Deploying authenticated Edge Functions..."
 supabase functions deploy create-project
 supabase functions deploy enqueue-build
 supabase functions deploy enqueue-generation
+supabase functions deploy workspace-read
 
 echo "Configuring Supabase Edge Function secrets..."
-supabase secrets set \
-  "MOTAWERI_GITHUB_TOKEN=$MOTAWERI_GITHUB_TOKEN" \
-  "MOTAWERI_GITHUB_REPOSITORY=$repo" \
+supabase secrets set \\
+  "SUPABASE_ANON_KEY=$SUPABASE_ANON_KEY" \\
+  "SUPABASE_SERVICE_ROLE_KEY=$SUPABASE_SERVICE_ROLE_KEY" \\
+  "MOTAWERI_GITHUB_TOKEN=$MOTAWERI_GITHUB_TOKEN" \\
+  "MOTAWERI_GITHUB_REPOSITORY=$repo" \\
   "MOTAWERI_ALLOWED_ORIGIN=$MOTAWERI_ALLOWED_ORIGIN"
 
 echo "Configuring GitHub Actions worker secrets..."
