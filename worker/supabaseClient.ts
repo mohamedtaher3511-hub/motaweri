@@ -193,7 +193,7 @@ export class SupabaseWorkerApiClient implements WorkerApi {
     filePath: string,
     fileName: string,
     expectedSha256: string,
-    opts?: { signed?: boolean; signingDetails?: string },
+    opts?: { signed?: boolean; signingDetails?: string; callbackId?: string },
   ): Promise<ArtifactRecord> {
     const context = this.contexts.get(jobId);
     if (!context) throw new Error('Worker has no project context for this job');
@@ -267,7 +267,7 @@ export class SupabaseWorkerApiClient implements WorkerApi {
     };
   }
 
-  async completeJob(jobId: string, leaseId: string, testReport: Partial<TestResultReport>, logs: string[]): Promise<void> {
+  async completeJob(jobId: string, leaseId: string, testReport: Partial<TestResultReport>, logs: string[], _callbackId?: string): Promise<void> {
     const completed = await this.request<boolean>('/rest/v1/rpc/motaweri_complete_job', {
       method: 'POST',
       body: JSON.stringify({ p_job_id: jobId, p_lease_token: leaseId, p_test_report: testReport, p_logs: logs.slice(-200) }),
@@ -276,7 +276,7 @@ export class SupabaseWorkerApiClient implements WorkerApi {
     this.contexts.delete(jobId);
   }
 
-  async failJob(jobId: string, leaseId: string, error: string, retryable: boolean, logs: string[]): Promise<void> {
+  async failJob(jobId: string, leaseId: string, error: string, retryable: boolean, logs: string[], _callbackId?: string): Promise<void> {
     const status = await this.request<string | null>('/rest/v1/rpc/motaweri_fail_job', {
       method: 'POST',
       body: JSON.stringify({
