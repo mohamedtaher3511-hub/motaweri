@@ -41,7 +41,6 @@ Deno.serve(async (req: Request) => {
   const projectId = typeof input.projectId === "string" ? input.projectId.trim() : "";
   if (!projectId || projectId.length > 160) return json(400, { error: "A valid projectId is required" }, origin);
 
-  const admin = createClient(supabaseUrl, serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
   const { data: taskId, error: enqueueError } = await userClient.rpc("motaweri_enqueue_generation", {
     p_project_id: projectId,
   });
