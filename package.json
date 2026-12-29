@@ -12,7 +12,8 @@
     "lint": "tsc --noEmit",
     "worker": "tsx worker/worker.ts",
     "test:phase2": "tsx tests/phase2.test.ts",
-    "test:e2e:website": "tsx tests/e2e-website.ts"
+    "test:e2e:website": "tsx tests/e2e-website.ts",
+    "test:supabase": "tsx tests/supabase-migration.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

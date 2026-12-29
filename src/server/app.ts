@@ -1,5 +1,6 @@
 import express from 'express';
 import crypto from 'crypto';
+import { gzipSync } from 'node:zlib';
 import fs from 'fs';
 import path from 'path';
 import { Store, store as defaultStore } from './store.ts';
@@ -26,11 +27,83 @@ import {
   PlatformType,
   Project,
   ProjectJob,
+  ProjectSpec,
   TestResultReport,
   UserAccount,
   WorkerCapabilities,
   WorkerRecord,
 } from './types.ts';
+import {
+  authenticateSupabaseToken,
+  createSupabaseMessage,
+  createSupabaseBanjarMessage,
+  createSupabaseArtifactSignedUrl,
+  getSupabaseProjectSpec,
+  saveSupabaseProjectSpec,
+  approveSupabaseProjectSpec,
+  createSupabaseProject,
+  enqueueSupabaseBuild,
+  listSupabaseMessages,
+  listSupabaseProjectJobs,
+  listSupabaseProjectArtifacts,
+  setSupabaseJobQueueState,
+  setSupabaseProjectQuote,
+  listSupabaseProjects,
+  SupabaseGatewayError,
+  SupabaseIdentity,
+  SupabaseMessageRow,
+  SupabaseProjectRow,
+} from './supabaseGateway.ts';
+
+
+function createSourceTarGzip(files: Array<{ path: string; content: string }>): Buffer {
+  if (!Array.isArray(files) || files.length === 0 || files.length > 500) {
+    throw new Error('Generated source file count is outside the allowed range');
+  }
+  const chunks: Buffer[] = [];
+  const writeText = (target: Buffer, offset: number, length: number, value: string) => {
+    target.write(value.slice(0, length), offset, length, 'utf8');
+  };
+  const octal = (value: number, width: number) => {
+    const encoded = value.toString(8).padStart(width - 1, '0');
+    if (encoded.length >= width) throw new Error('Generated source archive entry is too large');
+    return `${encoded}\0`;
+  };
+
+  for (const file of files) {
+    const normalized = String(file.path || '').replace(/\\/g, '/');
+    if (!normalized || normalized.startsWith('/') || normalized.split('/').some((part) =>
+      !part || part === '.' || part === '..' || part.includes('\0')
+    )) {
+      throw new Error('BANJAR generated an unsafe source path');
+    }
+    const name = normalized.split('/').pop() || '';
+    const prefix = normalized.slice(0, normalized.length - name.length - (normalized.includes('/') ? 1 : 0));
+    if (Buffer.byteLength(name) > 100 || Buffer.byteLength(prefix) > 155) {
+      throw new Error('Generated source path exceeds the archive format limit');
+    }
+    const body = Buffer.from(String(file.content ?? ''), 'utf8');
+    const header = Buffer.alloc(512, 0);
+    writeText(header, 0, 100, name);
+    writeText(header, 100, 8, octal(0o644, 8));
+    writeText(header, 108, 8, octal(0, 8));
+    writeText(header, 116, 8, octal(0, 8));
+    writeText(header, 124, 12, octal(body.length, 12));
+    writeText(header, 136, 12, octal(Math.floor(Date.now() / 1000), 12));
+    header.fill(0x20, 148, 156);
+    header[156] = 0x30;
+    writeText(header, 257, 6, 'ustar\0');
+    writeText(header, 263, 2, '00');
+    writeText(header, 345, 155, prefix);
+    const checksum = header.reduce((sum, byte) => sum + byte, 0);
+    writeText(header, 148, 8, `${checksum.toString(8).padStart(6, '0')}\0 `);
+    chunks.push(header, body);
+    const remainder = body.length % 512;
+    if (remainder) chunks.push(Buffer.alloc(512 - remainder, 0));
+  }
+  chunks.push(Buffer.alloc(1024, 0));
+  return gzipSync(Buffer.concat(chunks), { level: 9 });
+}
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const SESSION_SIGNING_KEY = resolveRequiredSigningKey('SESSION_SECRET', 'session-token');
@@ -1366,6 +1439,504 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
     const authUser = resolveAuthorizedUser(req, res);
     if (!authUser) return;
     res.json(appStore.quotas);
+  });
+
+  // Public Supabase browser configuration. The anon key is intentionally public;
+  // service-role credentials are never returned by this endpoint.
+  app.get('/api/v2/auth/config', (_req, res) => {
+    const url = process.env.SUPABASE_URL?.trim().replace(/\/+$/, '') || '';
+    const anonKey = process.env.SUPABASE_ANON_KEY?.trim() || '';
+    return res.json({ enabled: Boolean(url && anonKey), ...(url && anonKey ? { url, anonKey } : {}) });
+  });
+
+  // Supabase JWT API (v2). This runs alongside the legacy session API while
+  // account linking and the frontend auth migration are completed.
+  function getSupabaseBearer(req: express.Request, res: express.Response): string | null {
+    const header = req.header('authorization') || '';
+    if (!header.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Supabase Bearer token is required' });
+      return null;
+    }
+    return header.slice(7).trim();
+  }
+
+  function sendSupabaseError(res: express.Response, err: unknown) {
+    if (err instanceof SupabaseGatewayError) {
+      return res.status(err.status).json({ error: err.message });
+    }
+    return res.status(502).json({ error: 'Supabase service request failed' });
+  }
+
+  function mapSupabaseProject(row: SupabaseProjectRow): Project {
+    return {
+      id: row.id,
+      title: row.title,
+      description: row.description,
+      platform: row.platform,
+      ownerId: row.owner_id,
+      assignedToRole: row.assigned_to_role,
+      currentJobId: row.current_job_id || undefined,
+      quote: row.quote || undefined,
+      versions: (row.versions || []) as Project['versions'],
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  function mapSupabaseMessage(row: SupabaseMessageRow): ChatMessage {
+    return {
+      id: row.id,
+      projectId: row.project_id,
+      sender: row.sender,
+      text: row.body,
+      timestamp: row.created_at,
+      metadata: row.metadata as ChatMessage['metadata'],
+    };
+  }
+
+  app.get('/api/v2/me', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    try {
+      const identity = await authenticateSupabaseToken(token);
+      return res.json(identity);
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.get('/api/v2/projects', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    try {
+      await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      return res.json(projects.map(mapSupabaseProject));
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.post('/api/v2/projects', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+    const platform = req.body?.platform;
+    if (!title || !description || !['ANDROID', 'WEBSITE'].includes(String(platform))) {
+      return res.status(400).json({ error: 'title, description, and a supported platform are required' });
+    }
+    try {
+      await authenticateSupabaseToken(token);
+      const project = await createSupabaseProject(token, {
+        title,
+        description,
+        platform: platform as PlatformType,
+      });
+      return res.status(201).json(mapSupabaseProject(project));
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.post('/api/v2/projects/:projectId/quote', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    try {
+      const identity = await authenticateSupabaseToken(token);
+      if (identity.role !== 'OWNER') return res.status(403).json({ error: 'Owner privileges required to issue a VIP quote' });
+      const projects = await listSupabaseProjects(token);
+      const project = projects.find((item) => item.id === req.params.projectId);
+      if (!project || project.assigned_to_role !== 'VIP_CLIENT') {
+        return res.status(404).json({ error: 'VIP project not found' });
+      }
+      const amountUsd = Number(req.body?.amountUsd);
+      const featuresSummary = typeof req.body?.featuresSummary === 'string' ? req.body.featuresSummary.trim() : '';
+      if (!Number.isFinite(amountUsd) || amountUsd <= 0 || amountUsd > 100000
+        || featuresSummary.length < 10 || featuresSummary.length > 1000) {
+        return res.status(400).json({ error: 'A quote amount between 1 and 100000 USD and a 10-1000 character scope summary are required' });
+      }
+      const updated = await setSupabaseProjectQuote(project.id, { amountUsd, approved: false, featuresSummary });
+      const message = await createSupabaseMessage(token, identity, project.id,
+        `أصدر المالك عرض سعر للمشروع بقيمة ${amountUsd}. راجع نطاق العمل ووافق عليه قبل بدء التنفيذ.`);
+      return res.status(200).json({ project: mapSupabaseProject(updated), message: mapSupabaseMessage(message) });
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.post('/api/v2/projects/:projectId/quote/approve', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    try {
+      const identity = await authenticateSupabaseToken(token);
+      if (identity.role !== 'VIP_CLIENT') return res.status(403).json({ error: 'Only the VIP project owner can approve this quote' });
+      const projects = await listSupabaseProjects(token);
+      const project = projects.find((item) => item.id === req.params.projectId);
+      if (!project || project.owner_id !== identity.id || project.assigned_to_role !== 'VIP_CLIENT') {
+        return res.status(404).json({ error: 'VIP project not found' });
+      }
+      if (!project.quote || project.quote.amountUsd <= 0) {
+        return res.status(409).json({ error: 'The owner has not issued a quote yet' });
+      }
+      if (project.quote.approved) return res.status(409).json({ error: 'This quote has already been approved' });
+      const updated = await setSupabaseProjectQuote(project.id, { ...project.quote, approved: true });
+      const message = await createSupabaseMessage(token, identity, project.id,
+        `وافقت على عرض السعر (${project.quote.amountUsd}) ونطاق العمل المحدد. يمكن الآن استكمال وثيقة PRD.`);
+      return res.json({ project: mapSupabaseProject(updated), message: mapSupabaseMessage(message) });
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.get('/api/v2/projects/:projectId/spec', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    try {
+      await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      if (!projects.some((project) => project.id === req.params.projectId)) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      const spec = await getSupabaseProjectSpec(req.params.projectId);
+      return res.json(spec);
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.post('/api/v2/projects/:projectId/spec', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    const rawAnswers = req.body?.answers;
+    if (!rawAnswers || typeof rawAnswers !== 'object' || Array.isArray(rawAnswers)) {
+      return res.status(400).json({ error: 'Consultation answers must be an object' });
+    }
+    const answerEntries = Object.entries(rawAnswers as Record<string, unknown>);
+    if (answerEntries.length > 30 || answerEntries.some(([key, value]) =>
+      !key.trim() || key.length > 100 || typeof value !== 'string' || value.length > 1000
+    )) {
+      return res.status(400).json({ error: 'Consultation answers exceed the allowed limits' });
+    }
+    const answers = Object.fromEntries(answerEntries) as Record<string, string>;
+    try {
+      const identity = await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      const project = projects.find((item) => item.id === req.params.projectId);
+      if (!project) return res.status(404).json({ error: 'Project not found' });
+      if (!process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()) {
+        throw new SupabaseGatewayError(503, 'BANJAR PRD persistence is not configured on the server');
+      }
+      const spec = await BanjarAgent.generateSpec(
+        `${project.title}: ${project.description}`,
+        project.platform,
+        answers,
+      );
+      const saved = await saveSupabaseProjectSpec({
+        projectId: project.id,
+        userId: identity.id,
+        answers,
+        spec: spec as unknown as Record<string, unknown>,
+      });
+      const summary = [
+        'وثيقة PRD جاهزة للمراجعة. لم يبدأ البناء بعد.',
+        `اسم المشروع: ${spec.appName}`,
+        `الملخص: ${spec.summary}`,
+        `المميزات: ${spec.features.join('، ')}`,
+        `المعمارية: ${spec.architecture}`,
+        `الشاشات: ${spec.uiScreens.join('، ')}`,
+        `الاعتماد: ${spec.generationOrigin === 'fallback' ? 'قالب احتياطي معلن' : 'مولّد AI'}`,
+      ].join('\\n\\n');
+      const message = await createSupabaseBanjarMessage(project.id, summary, {
+        type: 'PRD_READY',
+        generationOrigin: spec.generationOrigin || 'unknown',
+        generationModel: spec.generationModel || 'unknown',
+      });
+      return res.status(201).json({ spec: saved, message: mapSupabaseMessage(message) });
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.post('/api/v2/projects/:projectId/spec/approve', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    try {
+      await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      if (!projects.some((project) => project.id === req.params.projectId)) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      if (!process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()) {
+        throw new SupabaseGatewayError(503, 'BANJAR approval persistence is not configured on the server');
+      }
+      const approved = await approveSupabaseProjectSpec(req.params.projectId);
+      const message = await createSupabaseBanjarMessage(
+        req.params.projectId,
+        'تم اعتماد وثيقة PRD. أصبح المشروع مؤهلاً لإرسال ملفات المصدر إلى عامل البناء؛ لم يبدأ البناء تلقائياً.',
+        { type: 'PRD_APPROVED', approvedAt: approved.approved_at },
+      );
+      return res.json({ spec: approved, message: mapSupabaseMessage(message) });
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.post('/api/v2/projects/:projectId/source/build', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    try {
+      const identity = await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      const project = projects.find((item) => item.id === req.params.projectId);
+      if (!project) return res.status(404).json({ error: 'Project not found' });
+      if (project.assigned_to_role === 'VIP_CLIENT' && (!project.quote || project.quote.approved !== true)) {
+        return res.status(409).json({ error: 'Owner-issued VIP quote approval is required before source generation' });
+      }
+      if (!process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || !process.env.SUPABASE_URL?.trim()) {
+        throw new SupabaseGatewayError(503, 'Server-side Supabase storage is not configured');
+      }
+      const savedSpec = await getSupabaseProjectSpec(project.id);
+      if (!savedSpec || savedSpec.status !== 'APPROVED') {
+        throw new SupabaseGatewayError(409, 'Approve the BANJAR PRD before generating source files');
+      }
+
+      const generated = await BanjarAgent.generateFiles(
+        savedSpec.spec as unknown as ProjectSpec,
+        savedSpec.answers,
+      );
+      const archive = createSourceTarGzip(generated.files);
+      if (archive.length > 50 * 1024 * 1024) {
+        throw new SupabaseGatewayError(413, 'Generated source archive exceeds the 50 MB build limit');
+      }
+      const sourceSha256 = crypto.createHash('sha256').update(archive).digest('hex');
+      const storagePath = `${identity.id}/${project.id}/source-${Date.now()}.tar.gz`;
+      const storageUrl = process.env.SUPABASE_URL!.trim().replace(/\/+$/, '');
+      const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY!.trim();
+      const encodedPath = storagePath.split('/').map(encodeURIComponent).join('/');
+      const archiveBody = new ArrayBuffer(archive.length);
+      new Uint8Array(archiveBody).set(archive);
+      const uploadResponse = await fetch(
+        `${storageUrl}/storage/v1/object/motaweri-private/${encodedPath}`,
+        {
+          method: 'POST',
+          headers: {
+            apikey: serviceKey,
+            Authorization: `Bearer ${serviceKey}`,
+            'Content-Type': 'application/gzip',
+            'x-upsert': 'false',
+          },
+          body: archiveBody,
+        },
+      );
+      if (!uploadResponse.ok) {
+        throw new SupabaseGatewayError(502, 'Could not upload generated source archive to private storage');
+      }
+
+      let job: Awaited<ReturnType<typeof enqueueSupabaseBuild>>;
+      try {
+        job = await enqueueSupabaseBuild(token, {
+          projectId: project.id,
+          platform: project.platform,
+          sourceArchivePath: storagePath,
+          sourceSha256,
+        });
+      } catch (enqueueError) {
+        await fetch(`${storageUrl}/storage/v1/object/motaweri-private`, {
+          method: 'DELETE',
+          headers: {
+            apikey: serviceKey,
+            Authorization: `Bearer ${serviceKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ prefixes: [storagePath] }),
+        }).catch(() => undefined);
+        throw enqueueError;
+      }
+
+      const message = await createSupabaseBanjarMessage(
+        project.id,
+        `اكتمل توليد ملفات المصدر ورفعها إلى التخزين الخاص. حالة مهمة البناء: ${job.status}. ${job.message}`,
+        {
+          type: 'SOURCE_GENERATED_AND_QUEUED',
+          jobId: job.jobId,
+          sourceSha256,
+          fileCount: generated.files.length,
+          generationOrigin: generated.metadata.origin,
+          generationModel: generated.metadata.model,
+          fallbackUsed: generated.metadata.fallbackUsed,
+        },
+      );
+      return res.status(202).json({
+        job,
+        source: { sha256: sourceSha256, fileCount: generated.files.length },
+        generation: generated.metadata,
+        message: mapSupabaseMessage(message),
+      });
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.post('/api/v2/projects/:projectId/builds', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    const platform = req.body?.platform;
+    const sourceArchivePath = typeof req.body?.sourceArchivePath === 'string'
+      ? req.body.sourceArchivePath.trim() : '';
+    const sourceSha256 = typeof req.body?.sourceSha256 === 'string'
+      ? req.body.sourceSha256.trim().toLowerCase() : '';
+    if (!['ANDROID', 'WEBSITE'].includes(String(platform))
+      || !/^[A-Za-z0-9._-]+\.tar\.gz$/.test(sourceArchivePath.split('/').pop() || '')
+      || !/^[a-f0-9]{64}$/.test(sourceSha256)) {
+      return res.status(400).json({ error: 'Valid platform, private source archive path, and SHA-256 are required' });
+    }
+    try {
+      await authenticateSupabaseToken(token);
+      const result = await enqueueSupabaseBuild(token, {
+        projectId: req.params.projectId,
+        platform: platform as PlatformType,
+        sourceArchivePath,
+        sourceSha256,
+      });
+      return res.status(202).json(result);
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.post('/api/v2/projects/:projectId/jobs/:jobId/:action', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    const action = req.params.action;
+    if (action !== 'pause' && action !== 'resume') {
+      return res.status(400).json({ error: 'Unsupported queue action' });
+    }
+    try {
+      await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      if (!projects.some((project) => project.id === req.params.projectId)) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      const status = await setSupabaseJobQueueState(token, req.params.jobId, action);
+      return res.json({ jobId: req.params.jobId, status });
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.get('/api/v2/projects/:projectId/artifacts', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    try {
+      await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      if (!projects.some((project) => project.id === req.params.projectId)) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      const artifacts = await listSupabaseProjectArtifacts(token, req.params.projectId);
+      return res.json(artifacts);
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.get('/api/v2/projects/:projectId/artifacts/:artifactId/download', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    try {
+      await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      if (!projects.some((project) => project.id === req.params.projectId)) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      const artifacts = await listSupabaseProjectArtifacts(token, req.params.projectId);
+      const artifact = artifacts.find((item) => item.id === req.params.artifactId);
+      if (!artifact) return res.status(404).json({ error: 'Artifact not found' });
+      if (!artifact.verified) return res.status(409).json({ error: 'Artifact has not passed verification' });
+      const url = await createSupabaseArtifactSignedUrl(artifact.storage_path);
+      return res.json({ url, expiresInSeconds: 300, fileName: artifact.file_name });
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.get('/api/v2/projects/:projectId/jobs', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    try {
+      await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      if (!projects.some((project) => project.id === req.params.projectId)) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      const jobs = await listSupabaseProjectJobs(token, req.params.projectId);
+      return res.json(jobs);
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.get('/api/v2/projects/:projectId/messages', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    try {
+      await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      if (!projects.some((project) => project.id === req.params.projectId)) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      const messages = await listSupabaseMessages(token, req.params.projectId);
+      return res.json(messages.map(mapSupabaseMessage));
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
+  });
+
+  app.post('/api/v2/projects/:projectId/messages', async (req, res) => {
+    const token = getSupabaseBearer(req, res);
+    if (!token) return;
+    const body = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    if (!body) return res.status(400).json({ error: 'Message text is required' });
+    try {
+      const identity = await authenticateSupabaseToken(token);
+      const projects = await listSupabaseProjects(token);
+      if (!projects.some((project) => project.id === req.params.projectId)) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      const project = projects.find((item) => item.id === req.params.projectId)!;
+      if (!process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()) {
+        throw new SupabaseGatewayError(503, "BANJAR chat is not enabled: configure SUPABASE_SERVICE_ROLE_KEY on the server");
+      }
+      const message = await createSupabaseMessage(token, identity, req.params.projectId, body);
+
+      // BANJAR begins a real consultation on every client message. Replies are
+      // generated server-side and persisted with service-role credentials only.
+      // If admin persistence is not configured, do not fabricate a BANJAR reply.
+      const consultation = await BanjarAgent.generateConsultationQuestions(
+        `${project.title}: ${project.description}\nرسالة العميل: ${body}`,
+        project.platform,
+      );
+      const questionsText = consultation.questions
+        .map((question, index) => `${index + 1}. ${question.question}\n${question.options.map((option) => `   • ${option}`).join("\n")}`)
+        .join("\n\n");
+      const banjarMessage = await createSupabaseBanjarMessage(
+        req.params.projectId,
+        `أنا بَنْجَر. لن أبدأ البناء قبل اكتمال المتطلبات واعتماد وثيقة PRD. أحتاج توضيح النقاط التالية:\n\n${questionsText}`,
+        {
+          type: "CONSULTATION_QUESTIONS",
+          origin: consultation.origin,
+          model: consultation.model,
+          questions: consultation.questions,
+        },
+      );
+      return res.status(201).json({
+        message: mapSupabaseMessage(message),
+        banjar: mapSupabaseMessage(banjarMessage),
+      });
+    } catch (err) {
+      return sendSupabaseError(res, err);
+    }
   });
 
   // Projects Management

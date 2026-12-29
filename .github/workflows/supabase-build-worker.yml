@@ -1,0 +1,86 @@
+name: MOTAWERI Supabase Build Worker
+
+on:
+  repository_dispatch:
+    types: [motaweri-build-queued]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: motaweri-supabase-build-queue
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Run queued MOTAWERI builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      NODE_ENV: production
+      SESSION_SECRET: ${{ secrets.MOTAWERI_SESSION_SECRET }}
+      SOURCE_TOKEN_SECRET: ${{ secrets.MOTAWERI_SOURCE_TOKEN_SECRET }}
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      MOTAWERI_WORKER_BACKEND: supabase
+      MOTAWERI_WORKER_EXIT_WHEN_IDLE: "true"
+      MOTAWERI_WORKER_IDLE_POLLS: "3"
+      MOTAWERI_WORKER_POLL_MS: "5000"
+      MOTAWERI_WORKER_HEARTBEAT_MS: "25000"
+      MOTAWERI_DEPS_PROXY_URL: http://motaweri-deps-proxy:3128
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate required Supabase secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SUPABASE_URL"
+          test -n "$SUPABASE_ANON_KEY"
+          test -n "$SUPABASE_SERVICE_ROLE_KEY"
+          echo "Supabase worker credentials are present (values are not printed)."
+
+      - name: Create ephemeral server-only session secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "SESSION_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          echo "SOURCE_TOKEN_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+
+      - name: Build isolated worker and builder images
+        run: |
+          docker compose --profile images build \
+            motaweri-server motaweri-worker motaweri-docker-policy \
+            motaweri-deps-proxy builder-website builder-android
+
+      - name: Start Supabase-backed worker stack
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.worker-actions.yml up -d \
+            motaweri-server docker-socket-proxy motaweri-docker-policy \
+            motaweri-deps-proxy motaweri-worker
+
+      - name: Process durable queue until idle
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Wait for the worker container itself; following the whole Compose
+          # project can hang because the supporting services remain running.
+          docker wait motaweri-worker
+          docker logs --tail=200 motaweri-worker
+          status="$(docker inspect -f '{{.State.Status}}' motaweri-worker)"
+          exit_code="$(docker inspect -f '{{.State.ExitCode}}' motaweri-worker)"
+          echo "Worker container status: $status (exit $exit_code)"
+          test "$status" = "exited"
+          test "$exit_code" -eq 0
+
+      - name: Show worker summary
+        if: always()
+        run: docker compose -f docker-compose.yml -f docker-compose.worker-actions.yml logs --tail=120 motaweri-worker || true
+
+      - name: Stop ephemeral stack
+        if: always()
+        run: docker compose -f docker-compose.yml -f docker-compose.worker-actions.yml down --remove-orphans || true

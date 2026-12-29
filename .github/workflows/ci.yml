@@ -2,7 +2,7 @@ name: MOTAWERI CI Verification (Phase 3.1)
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, feat/supabase-background-queue ]
   pull_request:
   workflow_dispatch:
 
@@ -31,6 +31,12 @@ jobs:
       - name: 4. TypeScript check & lint (npm run lint)
         run: npm run lint
 
+      - name: 4a. Setup Deno for Supabase Edge Functions
+        uses: denoland/setup-deno@v2
+
+      - name: 4b. Type-check Supabase Edge Functions with Deno
+        run: deno check supabase/functions/enqueue-build/index.ts supabase/functions/create-project/index.ts
+
       - name: 5. Production frontend build (npm run build)
         run: npm run build
 
@@ -40,7 +46,10 @@ jobs:
       - name: 7. Run full verification suite (incl. Phase 3.1 & APK signing report)
         run: npm run test:phase2
 
-      - name: 8. Validate docker-compose.yml configuration
+      - name: 8. Validate Supabase queue migrations and enqueue function
+        run: npm run test:supabase
+
+      - name: 9. Validate docker-compose.yml configuration
         run: |
           export SESSION_SECRET="$(openssl rand -hex 32)"
           export SOURCE_TOKEN_SECRET="$(openssl rand -hex 32)"

@@ -34,11 +34,22 @@ export interface LeaseRenewResult {
   error?: string;
 }
 
+export interface WorkerApi {
+  heartbeat(name: string, capabilities: WorkerCapabilities): Promise<{ limits?: BuildLimitsConfig; heartbeatIntervalSeconds?: number }>;
+  renewJobLease(jobId: string, leaseId: string, status?: 'BUILDING' | 'TESTING', logs?: string[]): Promise<LeaseRenewResult>;
+  claimJob(capabilities: WorkerCapabilities): Promise<ClaimedJobResponse | null>;
+  downloadSourceArchive(sourceDownloadUrl: string, sourceDownloadToken: string, destPath: string): Promise<{ bytes: number; headerSha256: string }>;
+  reportProgress(jobId: string, leaseId: string, status: 'BUILDING' | 'TESTING', message: string, logs?: string[], progressPercent?: number, callbackId?: string): Promise<void>;
+  uploadArtifact(jobId: string, leaseId: string, kind: ArtifactKind, filePath: string, fileName: string, sha256: string, opts?: { signed?: boolean; signingDetails?: string; callbackId?: string }): Promise<ArtifactRecord>;
+  completeJob(jobId: string, leaseId: string, testReport: Partial<TestResultReport>, logs: string[], callbackId?: string): Promise<void>;
+  failJob(jobId: string, leaseId: string, error: string, retryable: boolean, logs: string[], callbackId?: string): Promise<void>;
+}
+
 function makeCallbackId(prefix: string): string {
   return `${prefix}_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
 }
 
-export class WorkerApiClient {
+export class WorkerApiClient implements WorkerApi {
   private readonly baseUrl: string;
   private readonly token: string;
 

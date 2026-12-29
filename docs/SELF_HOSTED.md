@@ -22,6 +22,7 @@ Copy `.env.example` to `.env` and fill in your own values (never commit `.env`):
 - `MOTAWERI_DOCKER_DEPS_NETWORK=motaweri-deps` (dedicated Stage 1 network with ICC disabled; Stage 2 build is always forced to `--network none`).
 - `MOTAWERI_DEPS_ALLOWED_HOSTS`: Comma-separated package registry hostnames only (defaults to npm/Maven/Google/Gradle).
 - `MOTAWERI_WORKER_TOKEN`: Populated in step 4 after registering a worker in the Owner Admin Panel.
+- Optional Supabase mode: set `SUPABASE_URL` and `SUPABASE_ANON_KEY` for the API. To use the Supabase-backed worker, also set `MOTAWERI_WORKER_BACKEND=supabase` and `SUPABASE_SERVICE_ROLE_KEY` (worker/server secret only; never expose it to a browser or APK). Apply all files in `supabase/migrations` before enabling this mode.
 
 ## 3. Build Images, Restrict Network & Start the Stack
 ```bash
@@ -38,7 +39,7 @@ docker compose up -d motaweri-server
 curl -fsS http://127.0.0.1:3000/api/health
 ```
 
-Register a worker in the web UI (**Owner Admin Panel → Build Workers**), copy the one-time `mwk_...` token into `MOTAWERI_WORKER_TOKEN` in `.env`, then start the socket proxy, worker, and Linux egress firewall:
+For the legacy file-backed queue, register a worker in the web UI (**Owner Admin Panel → Build Workers**) and copy its one-time `mwk_...` token into `.env`. For the Supabase queue, set `MOTAWERI_WORKER_BACKEND=supabase`, `SUPABASE_URL`, and `SUPABASE_SERVICE_ROLE_KEY` instead; the service-role key is consumed only by the worker container. Then start the socket proxy, worker, and Linux egress firewall:
 ```bash
 docker compose up -d docker-socket-proxy motaweri-docker-policy motaweri-deps-proxy motaweri-worker
 sudo ./scripts/self-hosted.sh restrict-deps-egress

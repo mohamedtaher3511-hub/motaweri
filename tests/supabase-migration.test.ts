@@ -1,0 +1,282 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+
+const root = process.cwd();
+const read = (file: string) => fs.readFileSync(path.join(root, file), "utf8");
+const initial = read("supabase/migrations/20261229000100_initial_core.sql");
+const hardening = read("supabase/migrations/20261229000200_queue_security_storage.sql");
+const rolePolicy = read("supabase/migrations/20261229000300_project_role_insert_policy.sql");
+const projectCreation = read("supabase/migrations/20261229000400_secure_project_creation.sql");
+const atomicEnqueue = read("supabase/migrations/20261229000500_atomic_build_enqueue.sql");
+const trialRead = read("supabase/migrations/20261229000600_trial_usage_read_rpc.sql");
+const workerCallbacks = read("supabase/migrations/20261229000700_worker_callbacks.sql");
+const workerClaims = read("supabase/migrations/20261229000800_worker_platform_claims.sql");
+const projectSpecs = read("supabase/migrations/20261229000900_project_specs.sql");
+const queueControls = read("supabase/migrations/20261229001000_job_pause_resume.sql");
+const enqueue = read("supabase/functions/enqueue-build/index.ts");
+const createProject = read("supabase/functions/create-project/index.ts");
+const gateway = read("src/server/supabaseGateway.ts");
+const supabaseWorker = read("worker/supabaseClient.ts");
+const workerMain = read("worker/worker.ts");
+const workerWorkflow = read(".github/workflows/supabase-build-worker.yml");
+const supabaseUi = read("src/components/SupabaseWorkspace.tsx");
+const appEntry = read("src/App.tsx");
+const serverApp = read("src/server/app.ts");
+const api = read("src/server/app.ts");
+
+function check(name: string, condition: unknown) {
+  assert.ok(condition, name);
+  process.stdout.write(`PASS ${name}\n`);
+}
+
+const pairedDollarQuotes = (source: string) =>
+  (source.match(/as \$\$/g) || []).length === (source.match(/^\$\$;$/gm) || []).length;
+
+check("all database functions use paired PostgreSQL dollar quotes",
+  [initial, hardening, rolePolicy, projectCreation, atomicEnqueue, trialRead, workerCallbacks, workerClaims, projectSpecs, queueControls].every(pairedDollarQuotes));
+check("tenant tables have RLS enabled",
+  ["motaweri_profiles", "motaweri_projects", "motaweri_jobs", "motaweri_messages", "motaweri_artifacts"]
+    .every((table) => initial.includes(`alter table public.${table} enable row level security`)));
+check("worker claim is atomic and skips locked jobs",
+  initial.includes("for update skip locked") && initial.includes("motaweri_claim_next_job"));
+check("raw lease token is hashed before persistence",
+  initial.includes("digest(raw_token, 'sha256')") && initial.includes("lease_token_hash"));
+check("worker claim RPC filters jobs by supported platforms",
+  workerClaims.includes("drop function if exists public.motaweri_claim_next_job(text)")
+  && workerClaims.includes("p_platforms text[]")
+  && workerClaims.includes("payload->>'platform' = any(p_platforms)")
+  && supabaseWorker.includes("p_platforms: capabilities.supportedPlatforms"));
+check("worker progress, completion, and failure RPCs validate the active lease",
+  workerCallbacks.includes("lease_token_hash = encode(digest(p_lease_token, 'sha256'), 'hex')")
+  && workerCallbacks.includes("lease_expires_at > now()")
+  && workerCallbacks.includes("status in ('BUILDING','TESTING')"));
+check("worker completion requires passing tests and a verified platform artifact",
+  workerCallbacks.includes("A passing test report is required to complete a build")
+  && workerCallbacks.includes("A verified platform artifact is required to complete a build")
+  && workerCallbacks.includes("a.verified = true"));
+check("Supabase worker claims jobs with service credentials and short-lived source URLs",
+  supabaseWorker.includes("SUPABASE_SERVICE_ROLE_KEY")
+  && supabaseWorker.includes("motaweri_claim_next_job")
+  && supabaseWorker.includes("signedStorageUrl(sourcePath, 60 * 60)"));
+check("Supabase worker verifies stored artifacts before registering them",
+  supabaseWorker.includes("motaweri-private")
+  && supabaseWorker.includes("Stored artifact failed SHA-256 read-back verification")
+  && supabaseWorker.includes("verified: true"));
+check("Supabase worker sends progress, completion, and failure through lease RPCs",
+  supabaseWorker.includes("motaweri_update_job_progress")
+  && supabaseWorker.includes("motaweri_complete_job")
+  && supabaseWorker.includes("motaweri_fail_job"));
+check("existing isolated Docker builder can select the Supabase queue backend",
+  workerMain.includes("MOTAWERI_WORKER_BACKEND")
+  && workerMain.includes("new SupabaseWorkerApiClient(config)"));
+check("worker callback RPCs are restricted to service role",
+  workerCallbacks.includes("grant execute on function public.motaweri_update_job_progress")
+  && workerCallbacks.includes("to service_role")
+  && workerCallbacks.includes("revoke all on function public.motaweri_complete_job"));
+check("worker claim RPC is service-role only",
+  initial.includes("revoke all on function public.motaweri_claim_next_job(text) from public, anon, authenticated")
+  && initial.includes("grant execute on function public.motaweri_claim_next_job(text) to service_role"));
+check("project inserts derive role from the protected profile",
+  rolePolicy.includes("owner_id = auth.uid()")
+  && rolePolicy.includes("select p.role")
+  && rolePolicy.includes("quote is null")
+  && rolePolicy.includes("current_job_id is null"));
+check("project creation derives identity and role from Supabase Auth",
+  projectCreation.includes("caller_id uuid := auth.uid()")
+  && projectCreation.includes("select role into caller_role")
+  && projectCreation.includes("assigned_to_role, quote")
+  && projectCreation.includes("grant execute on function public.motaweri_create_project(text, text, text) to authenticated"));
+check("VIP projects stay unquoted until owner consultation",
+  projectCreation.includes("if caller_role = 'VIP_CLIENT' then")
+  && projectCreation.includes("project_quote := null;")
+  && !projectCreation.includes("'approved', false"));
+check("trial usage RPC exposes only the authenticated caller's ledger rows",
+  trialRead.includes("where usage.user_id = auth.uid()")
+  && trialRead.includes("grant execute on function public.motaweri_get_trial_usage() to authenticated")
+  && trialRead.includes("revoke all on function public.motaweri_get_trial_usage() from public, anon"));
+check("server reads consumed trials from the protected ledger RPC",
+  gateway.includes("/rest/v1/rpc/motaweri_get_trial_usage")
+  && gateway.includes('item.platform === "ANDROID"')
+  && gateway.includes('item.platform === "WEBSITE"'));
+check("free trials are atomically limited to one per user and platform",
+  projectCreation.includes("primary key (user_id, platform)")
+  && projectCreation.includes("on conflict (user_id, platform) do nothing")
+  && projectCreation.includes("Free trial already used")
+  && projectCreation.includes("revoke all on public.motaweri_trial_usage from public, anon, authenticated"));
+check("build enqueue locks the project and blocks duplicate active jobs",
+  atomicEnqueue.includes("for update")
+  && atomicEnqueue.includes("current_job_id is not null")
+  && atomicEnqueue.includes("existing_status not in ('COMPLETED','FAILED','CANCELLED')"));
+check("build enqueue RPC is service-role only",
+  atomicEnqueue.includes("revoke all on function public.motaweri_enqueue_build(text,text,uuid,text,jsonb) from public, anon, authenticated")
+  && atomicEnqueue.includes("grant execute on function public.motaweri_enqueue_build(text,text,uuid,text,jsonb) to service_role"));
+check("enqueue Edge Function uses atomic RPC and restricted CORS",
+  enqueue.includes('rpc("motaweri_enqueue_build"')
+  && !enqueue.includes('"Access-Control-Allow-Origin": "*"')
+  && enqueue.includes("MOTAWERI_ALLOWED_ORIGIN")
+  && enqueue.includes("This project already has an active build"));
+check("source archive storage is private",
+  hardening.includes("'motaweri-private',\n  'motaweri-private',\n  false"));
+check("storage policies scope paths to authenticated user",
+  (hardening.match(/storage\.foldername\(name\)\)\[1\] = auth\.uid\(\)::text/g) || []).length >= 3);
+check("expired worker leases are re-queued or failed at attempt limit",
+  hardening.includes("attempts < max_attempts then 'BUILD_QUEUED' else 'FAILED'"));
+check("create-project authenticates caller and invokes trusted RPC",
+  createProject.includes("auth.getUser()")
+  && createProject.includes('client.rpc("motaweri_create_project"')
+  && !createProject.includes("SUPABASE_SERVICE_ROLE_KEY"));
+check("create-project validates inputs and reports exhausted trials",
+  createProject.includes("title.length > 120")
+  && createProject.includes("description.length > 10000")
+  && createProject.includes('error.code === "23505"'));
+check("enqueue verifies stored archive bytes against SHA-256",
+  enqueue.includes('.storage.from("motaweri-private").download(sourceArchivePath)')
+  && enqueue.includes('crypto.subtle.digest("SHA-256"')
+  && enqueue.includes("actualSha256 !== sourceSha256"));
+check("server exposes Supabase JWT routes for identity, projects, messages, and builds",
+  api.includes("/api/v2/me")
+  && api.includes("/api/v2/projects")
+  && api.includes("/api/v2/projects/:projectId/messages")
+  && api.includes("/api/v2/projects/:projectId/builds"));
+check("Supabase gateway authenticates clients with caller JWT and keeps privileged writes server-only",
+  gateway.includes("/auth/v1/user")
+  && gateway.includes("SUPABASE_ANON_KEY")
+  && gateway.includes("SUPABASE_SERVICE_ROLE_KEY")
+  && gateway.includes('sender: "BANJAR"')
+  && serverApp.includes("createSupabaseBanjarMessage")
+  && serverApp.includes("BanjarAgent.generateConsultationQuestions"));
+check("enqueue validates bearer identity, ownership, digest, and scoped storage path",
+  enqueue.includes("auth.getUser()")
+  && enqueue.includes("project.owner_id !== authData.user.id")
+  && enqueue.includes("^[a-f0-9]{64}$")
+  && enqueue.includes("expectedPrefix"));
+const authConfigRoute = serverApp.split("app.get('/api/v2/auth/config'")[1]?.split("});")[0] || "";
+check("Supabase auth config exposes only the public anon key and never service credentials",
+  authConfigRoute.includes("SUPABASE_ANON_KEY")
+  && !authConfigRoute.includes("SUPABASE_SERVICE_ROLE_KEY"));
+check("frontend uses Supabase password auth and does not auto-select demo users",
+  supabaseUi.includes("/auth/v1/token?grant_type=password")
+  && supabaseUi.includes("/auth/v1/signup")
+  && supabaseUi.includes("motaweri.supabase.session.v1")
+  && appEntry.includes("<SupabaseWorkspace />")
+  && appEntry.includes("config?.enabled === true"));
+check("Supabase workspace uses authenticated v2 project and message APIs",
+  supabaseUi.includes("/api/v2/me")
+  && supabaseUi.includes("/api/v2/projects")
+  && supabaseUi.includes("/messages")
+  && supabaseUi.includes("Authorization: `Bearer ${session.access_token}`"));
+check("enqueue dispatches a GitHub worker without losing the durable job on dispatch failure",
+  enqueue.includes("MOTAWERI_GITHUB_TOKEN")
+  && enqueue.includes("MOTAWERI_GITHUB_REPOSITORY")
+  && enqueue.includes("motaweri-build-queued")
+  && enqueue.includes("workerDispatched"));
+check("one-shot GitHub worker workflow uses Supabase secrets and the existing Docker stack",
+  workerWorkflow.includes("repository_dispatch:")
+  && workerWorkflow.includes("SUPABASE_SERVICE_ROLE_KEY")
+  && workerWorkflow.includes("docker compose")
+  && workerWorkflow.includes("docker-compose.worker-actions.yml"));
+check("worker can exit after the durable queue becomes idle",
+  workerMain.includes("MOTAWERI_WORKER_EXIT_WHEN_IDLE")
+  && workerMain.includes("Queue is idle; exiting worker run."));
+
+
+check("PRD table is tenant-scoped and clients cannot write or approve specs directly",
+  projectSpecs.includes("create table if not exists public.motaweri_project_specs")
+  && projectSpecs.includes("user_id = auth.uid() or public.motaweri_is_owner()")
+  && projectSpecs.includes("revoke all on public.motaweri_project_specs from public, anon, authenticated")
+  && projectSpecs.includes("grant select on public.motaweri_project_specs to authenticated"));
+check("BANJAR PRD generation and approval use trusted server persistence",
+  gateway.includes("saveSupabaseProjectSpec")
+  && gateway.includes("approveSupabaseProjectSpec")
+  && serverApp.includes("BanjarAgent.generateSpec")
+  && serverApp.includes("PRD_READY")
+  && serverApp.includes("PRD_APPROVED"));
+check("build enqueue rejects projects without an approved PRD",
+  enqueue.includes('.from("motaweri_project_specs")')
+  && enqueue.includes('approvedSpec.status !== "APPROVED"')
+  && enqueue.includes("BANJAR PRD approval is required"));
+check("Supabase workspace supports PRD review and explicit approval",
+  supabaseUi.includes("/spec/approve")
+  && supabaseUi.includes("إنشاء وثيقة PRD")
+  && supabaseUi.includes("اعتماد وثيقة PRD")
+  && supabaseUi.includes("projectSpec.status === 'APPROVED'"));
+
+
+check("approved PRD source generation packages files, uploads privately, and enqueues with SHA-256",
+  serverApp.includes("BanjarAgent.generateFiles")
+  && serverApp.includes("createSourceTarGzip")
+  && serverApp.includes("/storage/v1/object/motaweri-private/")
+  && serverApp.includes("crypto.createHash('sha256')")
+  && serverApp.includes("enqueueSupabaseBuild"));
+check("frontend exposes source generation only after PRD approval",
+  supabaseUi.includes("/source/build")
+  && supabaseUi.includes("توليد ملفات المشروع وبدء البناء")
+  && supabaseUi.includes("projectSpec?.status !== 'APPROVED'"));
+
+
+check("project job progress endpoint is tenant-authenticated and reads the RLS-protected queue",
+  serverApp.includes("/api/v2/projects/:projectId/jobs")
+  && gateway.includes("listSupabaseProjectJobs")
+  && gateway.includes("/rest/v1/motaweri_jobs?"));
+check("workspace polls and renders durable job progress",
+  supabaseUi.includes("/api/v2/projects/")
+  && supabaseUi.includes("/jobs")
+  && supabaseUi.includes("setInterval(() => void loadJobs(), 5000)")
+  && supabaseUi.includes("jobs[0].progress_percent"));
+
+
+check("artifact downloads require tenant visibility and verified artifact metadata",
+  serverApp.includes("/api/v2/projects/:projectId/artifacts")
+  && serverApp.includes("!artifact.verified")
+  && serverApp.includes("createSupabaseArtifactSignedUrl")
+  && gateway.includes("listSupabaseProjectArtifacts"));
+check("private artifact links expire after five minutes and stay server-signed",
+  gateway.includes("/storage/v1/object/sign/motaweri-private/")
+  && gateway.includes("expiresIn: 300")
+  && gateway.includes("SUPABASE_SERVICE_ROLE_KEY"));
+check("workspace lists verified artifacts and downloads them through the authenticated API",
+  supabaseUi.includes("/artifacts")
+  && supabaseUi.includes("/download")
+  && supabaseUi.includes("artifact.verified")
+  && supabaseUi.includes("ملفات التسليم والتحقق"));
+
+
+check("queue pause and resume are authenticated and limited to safe queued states",
+  queueControls.includes("auth.uid() is null")
+  && queueControls.includes("current_status <> 'BUILD_QUEUED'")
+  && queueControls.includes("current_status <> 'PAUSED'")
+  && queueControls.includes("grant execute on function public.motaweri_set_job_queue_state(text,text) to authenticated"));
+check("workspace exposes pause/resume only for queued or paused jobs",
+  serverApp.includes("/jobs/:jobId/:action")
+  && gateway.includes("motaweri_set_job_queue_state")
+  && supabaseUi.includes("changeJobState('pause')")
+  && supabaseUi.includes("changeJobState('resume')"));
+
+check("VIP quote issuance is restricted to owner and targets VIP projects",
+  serverApp.includes("/api/v2/projects/:projectId/quote")
+  && serverApp.includes("identity.role !== 'OWNER'")
+  && serverApp.includes("project.assigned_to_role !== 'VIP_CLIENT'")
+  && serverApp.includes("setSupabaseProjectQuote"));
+check("VIP quote approval is restricted to the authenticated VIP project owner",
+  serverApp.includes("/api/v2/projects/:projectId/quote/approve")
+  && serverApp.includes("identity.role !== 'VIP_CLIENT'")
+  && serverApp.includes("project.owner_id !== identity.id")
+  && serverApp.includes("approved: true"));
+check("VIP quote writes use the server-only Supabase service-role gateway",
+  gateway.includes("setSupabaseProjectQuote")
+  && gateway.includes("supabaseAdminRequest")
+  && gateway.includes('assigned_to_role: "eq.VIP_CLIENT"')
+  && !supabaseUi.includes("SUPABASE_SERVICE_ROLE_KEY"));
+check("Supabase workspace displays VIP quote and exposes owner issue/client approval actions",
+  supabaseUi.includes("issueVipQuote")
+  && supabaseUi.includes("approveVipQuote")
+  && supabaseUi.includes("الموافقة على عرض السعر")
+  && supabaseUi.includes("إرسال عرض السعر للعميل"));
+
+check("VIP build creation is blocked until the project owner approves the quote at both API and Edge Function layers",
+  serverApp.includes("Owner-issued VIP quote approval is required before source generation")
+  && enqueue.includes("assigned_to_role, quote")
+  && enqueue.includes("project.quote.approved !== true")
+  && enqueue.includes("Owner-issued VIP quote approval is required before a build can be queued"));
+process.stdout.write("Supabase migration and API checks completed.\n");
