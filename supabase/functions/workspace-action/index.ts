@@ -41,6 +41,7 @@ Deno.serve(async (req: Request) => {
 
   let input: {
     action?: unknown;
+    state?: unknown;
     projectId?: unknown;
     jobId?: unknown;
     artifactId?: unknown;
