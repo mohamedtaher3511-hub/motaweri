@@ -12,6 +12,7 @@ const atomicEnqueue = read("supabase/migrations/20261229000500_atomic_build_enqu
 const trialRead = read("supabase/migrations/20261229000600_trial_usage_read_rpc.sql");
 const workerCallbacks = read("supabase/migrations/20261229000700_worker_callbacks.sql");
 const workerClaims = read("supabase/migrations/20261229000800_worker_platform_claims.sql");
+const projectSpecs = read("supabase/migrations/20261229000800_project_specs.sql");
 const enqueue = read("supabase/functions/enqueue-build/index.ts");
 const createProject = read("supabase/functions/create-project/index.ts");
 const gateway = read("src/server/supabaseGateway.ts");
@@ -32,7 +33,7 @@ const pairedDollarQuotes = (source: string) =>
   (source.match(/as \$\$/g) || []).length === (source.match(/^\$\$;$/gm) || []).length;
 
 check("all database functions use paired PostgreSQL dollar quotes",
-  [initial, hardening, rolePolicy, projectCreation, atomicEnqueue, trialRead, workerCallbacks, workerClaims].every(pairedDollarQuotes));
+  [initial, hardening, rolePolicy, projectCreation, atomicEnqueue, trialRead, workerCallbacks, workerClaims, projectSpecs].every(pairedDollarQuotes));
 check("tenant tables have RLS enabled",
   ["motaweri_profiles", "motaweri_projects", "motaweri_jobs", "motaweri_messages", "motaweri_artifacts"]
     .every((table) => initial.includes(`alter table public.${table} enable row level security`)));
@@ -177,5 +178,27 @@ check("one-shot GitHub worker workflow uses Supabase secrets and the existing Do
 check("worker can exit after the durable queue becomes idle",
   workerMain.includes("MOTAWERI_WORKER_EXIT_WHEN_IDLE")
   && workerMain.includes("Queue is idle; exiting worker run."));
+
+
+check("PRD table is tenant-scoped and clients cannot write or approve specs directly",
+  projectSpecs.includes("create table if not exists public.motaweri_project_specs")
+  && projectSpecs.includes("user_id = auth.uid() or public.motaweri_is_owner()")
+  && projectSpecs.includes("revoke all on public.motaweri_project_specs from public, anon, authenticated")
+  && projectSpecs.includes("grant select on public.motaweri_project_specs to authenticated"));
+check("BANJAR PRD generation and approval use trusted server persistence",
+  gateway.includes("saveSupabaseProjectSpec")
+  && gateway.includes("approveSupabaseProjectSpec")
+  && serverApp.includes("BanjarAgent.generateSpec")
+  && serverApp.includes("PRD_READY")
+  && serverApp.includes("PRD_APPROVED"));
+check("build enqueue rejects projects without an approved PRD",
+  enqueue.includes('.from("motaweri_project_specs")')
+  && enqueue.includes('approvedSpec.status !== "APPROVED"')
+  && enqueue.includes("BANJAR PRD approval is required"));
+check("Supabase workspace supports PRD review and explicit approval",
+  supabaseUi.includes("/spec/approve")
+  && supabaseUi.includes("إنشاء وثيقة PRD")
+  && supabaseUi.includes("اعتماد وثيقة PRD")
+  && supabaseUi.includes("projectSpec.status === 'APPROVED'"));
 
 process.stdout.write("Supabase migration and API checks completed.\n");
