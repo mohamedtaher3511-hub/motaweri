@@ -60,13 +60,13 @@ function createSourceTarGzip(files: Array<{ path: string; content: string }>): B
   const octal = (value: number, width: number) => {
     const encoded = value.toString(8).padStart(width - 1, '0');
     if (encoded.length >= width) throw new Error('Generated source archive entry is too large');
-    return `${encoded}\\0`;
+    return `${encoded}\0`;
   };
 
   for (const file of files) {
-    const normalized = String(file.path || '').replace(/\\\\/g, '/');
+    const normalized = String(file.path || '').replace(/\\/g, '/');
     if (!normalized || normalized.startsWith('/') || normalized.split('/').some((part) =>
-      !part || part === '.' || part === '..' || part.includes('\\0')
+      !part || part === '.' || part === '..' || part.includes('\0')
     )) {
       throw new Error('BANJAR generated an unsafe source path');
     }
@@ -85,11 +85,11 @@ function createSourceTarGzip(files: Array<{ path: string; content: string }>): B
     writeText(header, 136, 12, octal(Math.floor(Date.now() / 1000), 12));
     header.fill(0x20, 148, 156);
     header[156] = 0x30;
-    writeText(header, 257, 6, 'ustar\\0');
+    writeText(header, 257, 6, 'ustar\0');
     writeText(header, 263, 2, '00');
     writeText(header, 345, 155, prefix);
     const checksum = header.reduce((sum, byte) => sum + byte, 0);
-    writeText(header, 148, 8, `${checksum.toString(8).padStart(6, '0')}\\0 `);
+    writeText(header, 148, 8, `${checksum.toString(8).padStart(6, '0')}\0 `);
     chunks.push(header, body);
     const remainder = body.length % 512;
     if (remainder) chunks.push(Buffer.alloc(512 - remainder, 0));
