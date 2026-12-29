@@ -1656,6 +1656,8 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
       const storageUrl = process.env.SUPABASE_URL!.trim().replace(/\/+$/, '');
       const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY!.trim();
       const encodedPath = storagePath.split('/').map(encodeURIComponent).join('/');
+      const archiveBody = new ArrayBuffer(archive.length);
+      new Uint8Array(archiveBody).set(archive);
       const uploadResponse = await fetch(
         `${storageUrl}/storage/v1/object/motaweri-private/${encodedPath}`,
         {
@@ -1666,7 +1668,7 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
             'Content-Type': 'application/gzip',
             'x-upsert': 'false',
           },
-          body: archive,
+          body: archiveBody,
         },
       );
       if (!uploadResponse.ok) {
