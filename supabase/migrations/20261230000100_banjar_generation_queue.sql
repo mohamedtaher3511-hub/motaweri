@@ -216,8 +216,138 @@ begin
     or task_row.lease_token_hash <> encode(digest(p_lease_token, 'sha256'), 'hex') then
     return false;
   end if;
-  if p_archive_path not like expected_prefix || 'source.tar.gz'
-    or p_sha256 !~ '^[a-f0-9]{64}$'
+  if p_archive_path is null
+    or p_archive_path <> expected_prefix || 'source.tar.gz'
+    or p_sha256 is null
+    or p_sha256 !~ '^[a-f0-9]{64}
+    or p_size_bytes > 52428800 then
+    raise exception 'Invalid generated source archive metadata' using errcode = '22023';
+  end if;
+
+  update public.motaweri_generation_tasks
+  set status = 'SOURCE_READY',
+      source_archive_path = p_archive_path,
+      source_sha256 = p_sha256,
+      source_size_bytes = p_size_bytes,
+      generation_metadata = coalesce(p_metadata, '{}'::jsonb),
+      lease_token_hash = null,
+      lease_expires_at = null,
+      last_error = null
+  where id = p_task_id;
+  return true;
+end;
+$$;
+
+create or replace function public.motaweri_fail_generation(
+  p_task_id uuid,
+  p_lease_token text,
+  p_error text,
+  p_retryable boolean default true
+)
+returns text language plpgsql security definer
+set search_path = public
+as $$
+declare
+  task_row public.motaweri_generation_tasks;
+  next_status text;
+begin
+  if auth.role() <> 'service_role' then
+    raise exception 'service role required' using errcode = '42501';
+  end if;
+  select * into task_row from public.motaweri_generation_tasks
+  where id = p_task_id for update;
+  if not found then return 'NOT_FOUND'; end if;
+  if task_row.status <> 'GENERATING'
+    or task_row.lease_expires_at is null or task_row.lease_expires_at <= now()
+    or task_row.lease_token_hash <> encode(digest(p_lease_token, 'sha256'), 'hex') then
+    return 'LEASE_LOST';
+  end if;
+
+  next_status := case
+    when p_retryable and task_row.attempts < task_row.max_attempts then 'GENERATION_QUEUED'
+    else 'FAILED'
+  end;
+  update public.motaweri_generation_tasks
+  set status = next_status,
+      last_error = left(coalesce(p_error, 'BANJAR generation failed'), 2000),
+      lease_token_hash = null,
+      lease_expires_at = null
+  where id = p_task_id;
+  return next_status;
+end;
+$$;
+
+alter table public.motaweri_generation_tasks
+  add column if not exists build_job_id text references public.motaweri_jobs(id) on delete set null;
+
+-- Idempotently hand a verified source archive to the existing isolated build queue.
+create or replace function public.motaweri_enqueue_build_from_generation(p_task_id uuid)
+returns text language plpgsql security definer
+set search_path = public
+as $
+declare
+  task_row public.motaweri_generation_tasks;
+  new_job_id text;
+  result_job_id text;
+begin
+  if auth.role() <> 'service_role' then
+    raise exception 'service role required' using errcode = '42501';
+  end if;
+  select * into task_row
+  from public.motaweri_generation_tasks
+  where id = p_task_id
+  for update;
+  if not found or task_row.status <> 'SOURCE_READY'
+    or task_row.source_archive_path is null
+    or task_row.source_sha256 is null then
+    raise exception 'Verified BANJAR source is not ready' using errcode = '55000';
+  end if;
+  if task_row.build_job_id is not null then
+    return task_row.build_job_id;
+  end if;
+  if not exists (
+    select 1 from public.motaweri_project_specs s
+    where s.project_id = task_row.project_id
+      and s.user_id = task_row.user_id
+      and s.status = 'APPROVED'
+  ) then
+    raise exception 'Approved BANJAR PRD is required' using errcode = '55000';
+  end if;
+
+  new_job_id := gen_random_uuid()::text;
+  result_job_id := public.motaweri_enqueue_build(
+    new_job_id,
+    task_row.project_id,
+    task_row.user_id,
+    task_row.payload->>'platform',
+    jsonb_build_object(
+      'platform', task_row.payload->>'platform',
+      'source_archive_path', task_row.source_archive_path,
+      'source_sha256', task_row.source_sha256
+    )
+  );
+  update public.motaweri_generation_tasks
+  set build_job_id = result_job_id
+  where id = p_task_id;
+  return result_job_id;
+end;
+$;
+
+revoke all on function public.motaweri_enqueue_generation(text) from public, anon;
+grant execute on function public.motaweri_enqueue_generation(text) to authenticated;
+revoke all on function public.motaweri_claim_generation_task(text) from public, anon, authenticated;
+grant execute on function public.motaweri_claim_generation_task(text) to service_role;
+revoke all on function public.motaweri_renew_generation_lease(uuid,text) from public, anon, authenticated;
+grant execute on function public.motaweri_renew_generation_lease(uuid,text) to service_role;
+revoke all on function public.motaweri_complete_generation(uuid,text,text,text,bigint,jsonb) from public, anon, authenticated;
+grant execute on function public.motaweri_complete_generation(uuid,text,text,text,bigint,jsonb) to service_role;
+revoke all on function public.motaweri_fail_generation(uuid,text,text,boolean) from public, anon, authenticated;
+grant execute on function public.motaweri_fail_generation(uuid,text,text,boolean) to service_role;
+
+revoke all on function public.motaweri_enqueue_build_from_generation(uuid) from public, anon, authenticated;
+grant execute on function public.motaweri_enqueue_build_from_generation(uuid) to service_role;
+
+    or p_size_bytes is null
     or p_size_bytes <= 0
     or p_size_bytes > 52428800 then
     raise exception 'Invalid generated source archive metadata' using errcode = '22023';
