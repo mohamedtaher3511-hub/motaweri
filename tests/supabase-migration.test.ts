@@ -412,7 +412,8 @@ check("workspace UI routes pause/resume and verified artifact downloads through 
   supabaseUi.includes("action: 'job-state'")
   && supabaseUi.includes("action: 'artifact-download'")
   && supabaseUi.includes("'/functions/v1/workspace-action'")
-  && !supabaseUi.includes("/api/v2/projects/"));
+  && !supabaseUi.includes("/jobs/")
+  && !supabaseUi.includes("/download"));
 check("workspace action function is type-checked and deployed by both Supabase deployment paths",
   read(".github/workflows/ci.yml").includes("supabase/functions/workspace-action/index.ts")
   && read(".github/workflows/deploy-supabase.yml").includes("supabase functions deploy workspace-action")
