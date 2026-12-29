@@ -1534,6 +1534,9 @@ export function createMotaweriApp(options: MotaweriAppOptions = {}): express.Exp
         return res.status(404).json({ error: 'Project not found' });
       }
       const project = projects.find((item) => item.id === req.params.projectId)!;
+      if (!process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()) {
+        throw new SupabaseGatewayError(503, "BANJAR chat is not enabled: configure SUPABASE_SERVICE_ROLE_KEY on the server");
+      }
       const message = await createSupabaseMessage(token, identity, req.params.projectId, body);
 
       // BANJAR begins a real consultation on every client message. Replies are
