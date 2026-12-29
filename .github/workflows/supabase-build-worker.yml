@@ -21,7 +21,7 @@ jobs:
       NODE_ENV: production
       SESSION_SECRET: ${{ secrets.MOTAWERI_SESSION_SECRET }}
       SOURCE_TOKEN_SECRET: ${{ secrets.MOTAWERI_SOURCE_TOKEN_SECRET }}
-      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_URL: https://jakicrnfevoaeubhwsvt.supabase.co
       SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
       MOTAWERI_WORKER_BACKEND: supabase
