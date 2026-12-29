@@ -283,3 +283,34 @@ check("VIP build creation is blocked until the project owner approves the quote 
   && enqueue.includes("project.quote.approved !== true")
   && enqueue.includes("Owner-issued VIP quote approval is required before a build can be queued"));
 process.stdout.write("Supabase migration and API checks completed.\n");
+
+
+const banjarGeneration = read("supabase/migrations/20261230000100_banjar_generation_queue.sql");
+check("BANJAR generation queue has tenant isolation and no client write privileges",
+  banjarGeneration.includes("create table if not exists public.motaweri_generation_tasks")
+  && banjarGeneration.includes("alter table public.motaweri_generation_tasks enable row level security")
+  && banjarGeneration.includes("user_id = auth.uid() or public.motaweri_is_owner()")
+  && banjarGeneration.includes("revoke all on public.motaweri_generation_tasks from public, anon, authenticated")
+  && banjarGeneration.includes("grant select on public.motaweri_generation_tasks to authenticated"));
+check("BANJAR generation enqueue derives ownership, approved PRD, and VIP quote from trusted rows",
+  banjarGeneration.includes("caller_id uuid := auth.uid()")
+  && banjarGeneration.includes("target.assigned_to_role = 'VIP_CLIENT'")
+  && banjarGeneration.includes("approved_spec.status = 'APPROVED'")
+  && banjarGeneration.includes("motaweri_enqueue_generation"));
+check("BANJAR generation claims are atomic and store only hashed lease tokens",
+  banjarGeneration.includes("for update skip locked")
+  && banjarGeneration.includes("digest(raw_token, 'sha256')")
+  && banjarGeneration.includes("motaweri_claim_generation_task"));
+check("BANJAR generation heartbeat and completion reject expired or invalid leases",
+  banjarGeneration.includes("motaweri_renew_generation_lease")
+  && banjarGeneration.includes("motaweri_complete_generation")
+  && banjarGeneration.includes("lease_expires_at is null or task_row.lease_expires_at <= now()")
+  && banjarGeneration.includes("lease_token_hash = encode(digest(p_lease_token, 'sha256'), 'hex')"));
+check("BANJAR source completion validates private user/project/task path, SHA-256, and archive size",
+  banjarGeneration.includes("expected_prefix := task_row.user_id::text || '/' || task_row.project_id || '/' || task_row.id::text || '/'")
+  && banjarGeneration.includes("p_sha256 !~ '^[a-f0-9]{64}$'")
+  && banjarGeneration.includes("p_size_bytes > 52428800"));
+check("BANJAR generation failures retry only within the configured attempt limit",
+  banjarGeneration.includes("p_retryable and task_row.attempts < task_row.max_attempts")
+  && banjarGeneration.includes("grant execute on function public.motaweri_fail_generation(uuid,text,text,boolean) to service_role"));
+process.stdout.write("BANJAR generation queue checks completed.\\n");
