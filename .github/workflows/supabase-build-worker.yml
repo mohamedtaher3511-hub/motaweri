@@ -67,8 +67,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker compose -f docker-compose.yml -f docker-compose.worker-actions.yml logs \
-            --follow --tail=200 motaweri-worker
+          # Wait for the worker container itself; following the whole Compose
+          # project can hang because the supporting services remain running.
+          docker wait motaweri-worker
+          docker logs --tail=200 motaweri-worker
           status="$(docker inspect -f '{{.State.Status}}' motaweri-worker)"
           exit_code="$(docker inspect -f '{{.State.ExitCode}}' motaweri-worker)"
           echo "Worker container status: $status (exit $exit_code)"
