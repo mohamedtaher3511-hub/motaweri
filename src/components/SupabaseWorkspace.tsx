@@ -351,7 +351,7 @@ export const SupabaseWorkspace: React.FC = () => {
         status: string;
         workerDispatched: boolean;
         message: string;
-      }>(`/api/v2/projects/${encodeURIComponent(selected.id)}/source/build`, { method: 'POST' });
+      }>(`/functions/v1/enqueue-generation`, { method: 'POST', body: JSON.stringify({ projectId: selected.id }) });
       setBuildStatus(`مهمة BANJAR ${result.taskId} · ${result.status}`);
       setNotice(result.message);
       await loadWorkspace();
