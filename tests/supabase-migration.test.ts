@@ -10,6 +10,7 @@ const rolePolicy = read("supabase/migrations/20261229000300_project_role_insert_
 const projectCreation = read("supabase/migrations/20261229000400_secure_project_creation.sql");
 const atomicEnqueue = read("supabase/migrations/20261229000500_atomic_build_enqueue.sql");
 const trialRead = read("supabase/migrations/20261229000600_trial_usage_read_rpc.sql");
+const workerCallbacks = read("supabase/migrations/20261229000700_worker_callbacks.sql");
 const enqueue = read("supabase/functions/enqueue-build/index.ts");
 const createProject = read("supabase/functions/create-project/index.ts");
 const gateway = read("src/server/supabaseGateway.ts");
@@ -24,7 +25,7 @@ const pairedDollarQuotes = (source: string) =>
   (source.match(/as \$\$/g) || []).length === (source.match(/^\$\$;$/gm) || []).length;
 
 check("all database functions use paired PostgreSQL dollar quotes",
-  [initial, hardening, rolePolicy, projectCreation, atomicEnqueue, trialRead].every(pairedDollarQuotes));
+  [initial, hardening, rolePolicy, projectCreation, atomicEnqueue, trialRead, workerCallbacks].every(pairedDollarQuotes));
 check("tenant tables have RLS enabled",
   ["motaweri_profiles", "motaweri_projects", "motaweri_jobs", "motaweri_messages", "motaweri_artifacts"]
     .every((table) => initial.includes(`alter table public.${table} enable row level security`)));
@@ -32,6 +33,18 @@ check("worker claim is atomic and skips locked jobs",
   initial.includes("for update skip locked") && initial.includes("motaweri_claim_next_job"));
 check("raw lease token is hashed before persistence",
   initial.includes("digest(raw_token, 'sha256')") && initial.includes("lease_token_hash"));
+check("worker progress, completion, and failure RPCs validate the active lease",
+  workerCallbacks.includes("lease_token_hash = encode(digest(p_lease_token, 'sha256'), 'hex')")
+  && workerCallbacks.includes("lease_expires_at > now()")
+  && workerCallbacks.includes("status in ('BUILDING','TESTING')"));
+check("worker completion requires passing tests and a verified platform artifact",
+  workerCallbacks.includes("A passing test report is required to complete a build")
+  && workerCallbacks.includes("A verified platform artifact is required to complete a build")
+  && workerCallbacks.includes("a.verified = true"));
+check("worker callback RPCs are restricted to service role",
+  workerCallbacks.includes("grant execute on function public.motaweri_update_job_progress")
+  && workerCallbacks.includes("to service_role")
+  && workerCallbacks.includes("revoke all on function public.motaweri_complete_job"));
 check("worker claim RPC is service-role only",
   initial.includes("revoke all on function public.motaweri_claim_next_job(text) from public, anon, authenticated")
   && initial.includes("grant execute on function public.motaweri_claim_next_job(text) to service_role"));
