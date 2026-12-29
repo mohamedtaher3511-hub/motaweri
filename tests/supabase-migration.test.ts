@@ -339,4 +339,4 @@ check("BANJAR generation workflow requires server-only Gemini and Supabase secre
 check("Supabase API proxies generation to the durable Edge Function instead of running AI inline",
   serverApp.includes("/functions/v1/enqueue-generation")
   && !serverApp.slice(serverApp.indexOf("/api/v2/projects/:projectId/source/build"), serverApp.indexOf("/api/v2/projects/:projectId/builds")).includes("BanjarAgent.generateFiles"));
-\nprocess.stdout.write("BANJAR generation queue checks completed.\\n");
+process.stdout.write("BANJAR generation queue checks completed.\n");
