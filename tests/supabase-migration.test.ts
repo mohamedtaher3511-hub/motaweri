@@ -16,7 +16,9 @@ function check(name: string, condition: unknown) {
 
 check("all database functions use paired PostgreSQL dollar quotes",
   (initial.match(/as \$\$/g) || []).length === (initial.match(/^\$\$;$/gm) || []).length
-  && (hardening.match(/as \$\$/g) || []).length === (hardening.match(/^\$\$;$/gm) || []).length);
+  && (hardening.match(/as \$\$/g) || []).length === (hardening.match(/^\$\$;$/gm) || []).length
+  && (rolePolicy.match(/as \$\$/g) || []).length === (rolePolicy.match(/^\$\$;$/gm) || []).length
+  && (projectCreation.match(/as \$\$/g) || []).length === (projectCreation.match(/^\$\$;$/gm) || []).length);
 check("tenant tables have RLS enabled",
   ["motaweri_profiles", "motaweri_projects", "motaweri_jobs", "motaweri_messages", "motaweri_artifacts"]
     .every((table) => new RegExp(`alter table public\\.${table} enable row level security`, "i").test(initial)));
