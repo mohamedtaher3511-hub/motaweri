@@ -271,6 +271,62 @@ begin
 end;
 $$;
 
+alter table public.motaweri_generation_tasks
+  add column if not exists build_job_id text references public.motaweri_jobs(id) on delete set null;
+
+-- Idempotently hand a verified source archive to the existing isolated build queue.
+create or replace function public.motaweri_enqueue_build_from_generation(p_task_id uuid)
+returns text language plpgsql security definer
+set search_path = public
+as $
+declare
+  task_row public.motaweri_generation_tasks;
+  new_job_id text;
+  result_job_id text;
+begin
+  if auth.role() <> 'service_role' then
+    raise exception 'service role required' using errcode = '42501';
+  end if;
+  select * into task_row
+  from public.motaweri_generation_tasks
+  where id = p_task_id
+  for update;
+  if not found or task_row.status <> 'SOURCE_READY'
+    or task_row.source_archive_path is null
+    or task_row.source_sha256 is null then
+    raise exception 'Verified BANJAR source is not ready' using errcode = '55000';
+  end if;
+  if task_row.build_job_id is not null then
+    return task_row.build_job_id;
+  end if;
+  if not exists (
+    select 1 from public.motaweri_project_specs s
+    where s.project_id = task_row.project_id
+      and s.user_id = task_row.user_id
+      and s.status = 'APPROVED'
+  ) then
+    raise exception 'Approved BANJAR PRD is required' using errcode = '55000';
+  end if;
+
+  new_job_id := gen_random_uuid()::text;
+  result_job_id := public.motaweri_enqueue_build(
+    new_job_id,
+    task_row.project_id,
+    task_row.user_id,
+    task_row.payload->>'platform',
+    jsonb_build_object(
+      'platform', task_row.payload->>'platform',
+      'source_archive_path', task_row.source_archive_path,
+      'source_sha256', task_row.source_sha256
+    )
+  );
+  update public.motaweri_generation_tasks
+  set build_job_id = result_job_id
+  where id = p_task_id;
+  return result_job_id;
+end;
+$;
+
 revoke all on function public.motaweri_enqueue_generation(text) from public, anon;
 grant execute on function public.motaweri_enqueue_generation(text) to authenticated;
 revoke all on function public.motaweri_claim_generation_task(text) from public, anon, authenticated;
@@ -281,3 +337,6 @@ revoke all on function public.motaweri_complete_generation(uuid,text,text,text,b
 grant execute on function public.motaweri_complete_generation(uuid,text,text,text,bigint,jsonb) to service_role;
 revoke all on function public.motaweri_fail_generation(uuid,text,text,boolean) from public, anon, authenticated;
 grant execute on function public.motaweri_fail_generation(uuid,text,text,boolean) to service_role;
+
+revoke all on function public.motaweri_enqueue_build_from_generation(uuid) from public, anon, authenticated;
+grant execute on function public.motaweri_enqueue_build_from_generation(uuid) to service_role;
