@@ -70,6 +70,7 @@ jobs:
           set -euo pipefail
           supabase functions deploy create-project --project-ref "$PROJECT_REF" --yes
           supabase functions deploy enqueue-build --project-ref "$PROJECT_REF" --yes
+          supabase functions deploy enqueue-generation --project-ref "$PROJECT_REF" --yes
 
       - name: Configure Edge Function secrets
         shell: bash
