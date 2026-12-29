@@ -40,7 +40,10 @@ jobs:
       - name: 7. Run full verification suite (incl. Phase 3.1 & APK signing report)
         run: npm run test:phase2
 
-      - name: 8. Validate docker-compose.yml configuration
+      - name: 8. Validate Supabase queue migrations and enqueue function
+        run: npm run test:supabase
+
+      - name: 9. Validate docker-compose.yml configuration
         run: |
           export SESSION_SECRET="$(openssl rand -hex 32)"
           export SOURCE_TOKEN_SECRET="$(openssl rand -hex 32)"
