@@ -395,4 +395,6 @@ check("manual Supabase deployment configures workspace-read and all required Edg
   deployScript.includes("supabase functions deploy workspace-read")
   && deployScript.includes("SUPABASE_ANON_KEY=$SUPABASE_ANON_KEY")
   && deployScript.includes("SUPABASE_SERVICE_ROLE_KEY=$SUPABASE_SERVICE_ROLE_KEY")
-  && deployScript.includes("MOTAWERI_ALLOWED_ORIGIN=$MOTAWERI_ALLOWED_ORIGIN"));
+  && deployScript.includes("MOTAWERI_ALLOWED_ORIGIN=$MOTAWERI_ALLOWED_ORIGIN")
+  && deployScript.includes("GEMINI_API_KEY")
+  && deployScript.includes("gh secret set GEMINI_API_KEY"));
