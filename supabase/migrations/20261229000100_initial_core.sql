@@ -67,6 +67,26 @@ create table if not exists public.motaweri_projects (
   updated_at timestamptz not null default now()
 );
 
+create or replace function public.motaweri_protect_project_privileges()
+returns trigger language plpgsql as $
+begin
+  if auth.role() <> 'service_role' then
+    if new.owner_id is distinct from old.owner_id
+      or new.assigned_to_role is distinct from old.assigned_to_role
+      or new.quote is distinct from old.quote
+      or new.versions is distinct from old.versions
+      or new.current_job_id is distinct from old.current_job_id then
+      raise exception 'Project ownership, billing, and delivery state are owner-managed';
+    end if;
+  end if;
+  return new;
+end;
+$;
+
+drop trigger if exists motaweri_projects_protect on public.motaweri_projects;
+create trigger motaweri_projects_protect before update on public.motaweri_projects
+for each row execute function public.motaweri_protect_project_privileges();
+
 create table if not exists public.motaweri_jobs (
   id text primary key,
   project_id text not null references public.motaweri_projects(id) on delete cascade,
@@ -194,11 +214,6 @@ for insert to authenticated with check (
   and exists (select 1 from public.motaweri_projects p
     where p.id = project_id and p.owner_id = auth.uid())
 );
-drop policy if exists motaweri_jobs_update on public.motaweri_jobs;
-create policy motaweri_jobs_update on public.motaweri_jobs
-for update to authenticated using (user_id = auth.uid() or public.motaweri_is_owner())
-with check (user_id = auth.uid() or public.motaweri_is_owner());
-
 drop policy if exists motaweri_messages_read on public.motaweri_messages;
 create policy motaweri_messages_read on public.motaweri_messages
 for select to authenticated using (
@@ -210,12 +225,11 @@ for select to authenticated using (
 drop policy if exists motaweri_messages_insert on public.motaweri_messages;
 create policy motaweri_messages_insert on public.motaweri_messages
 for insert to authenticated with check (
-  sender in ('USER','OWNER') and (
-    public.motaweri_is_owner() or exists (
-      select 1 from public.motaweri_projects p
-      where p.id = project_id and p.owner_id = auth.uid()
-    )
-  )
+  (sender = 'OWNER' and public.motaweri_is_owner()) or
+  (sender = 'USER' and exists (
+    select 1 from public.motaweri_projects p
+    where p.id = project_id and p.owner_id = auth.uid()
+  ))
 );
 
 drop policy if exists motaweri_artifacts_read on public.motaweri_artifacts;
@@ -229,12 +243,13 @@ for select to authenticated using (
 
 -- Worker claim is atomic: concurrent workers cannot claim the same queued job.
 create or replace function public.motaweri_claim_next_job(p_worker_name text)
-returns setof public.motaweri_jobs
+returns table(job public.motaweri_jobs, lease_token text)
 language plpgsql security definer
 set search_path = public
-as $$
+as $
 declare
   claimed public.motaweri_jobs;
+  raw_token text;
 begin
   if auth.role() <> 'service_role' then
     raise exception 'service role required';
@@ -249,26 +264,49 @@ begin
 
   if not found then return; end if;
 
+  raw_token := encode(gen_random_bytes(32), 'hex');
   update public.motaweri_jobs
   set status = 'BUILDING',
       attempts = attempts + 1,
       worker_name = left(coalesce(p_worker_name, 'github-actions'), 80),
-      lease_token_hash = encode(digest(gen_random_uuid()::text, 'sha256'), 'hex'),
+      lease_token_hash = encode(digest(raw_token, 'sha256'), 'hex'),
       lease_expires_at = now() + interval '30 minutes',
       current_step_message = 'تم استلام المهمة بواسطة عامل البناء'
   where id = claimed.id
   returning * into claimed;
 
-  return next claimed;
+  job := claimed;
+  lease_token := raw_token;
+  return next;
 end;
-$$;
+$;
+
+create or replace function public.motaweri_renew_job_lease(p_job_id text, p_lease_token text)
+returns boolean language plpgsql security definer
+set search_path = public
+as $
+begin
+  if auth.role() <> 'service_role' then
+    raise exception 'service role required';
+  end if;
+  update public.motaweri_jobs
+  set lease_expires_at = now() + interval '30 minutes'
+  where id = p_job_id
+    and lease_token_hash = encode(digest(p_lease_token, 'sha256'), 'hex')
+    and lease_expires_at > now()
+    and status in ('BUILDING','TESTING');
+  return found;
+end;
+$;
 
 revoke all on function public.motaweri_claim_next_job(text) from public, anon, authenticated;
 grant execute on function public.motaweri_claim_next_job(text) to service_role;
+revoke all on function public.motaweri_renew_job_lease(text,text) from public, anon, authenticated;
+grant execute on function public.motaweri_renew_job_lease(text,text) to service_role;
 
 -- No client-side writes to worker lease fields or artifact metadata: workers use service_role only.
 grant select, insert, update, delete on public.motaweri_projects to authenticated;
-grant select, insert, update on public.motaweri_jobs to authenticated;
+grant select on public.motaweri_jobs to authenticated;
 grant select, insert on public.motaweri_messages to authenticated;
 grant select on public.motaweri_artifacts to authenticated;
 grant select, update on public.motaweri_profiles to authenticated;
