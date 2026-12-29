@@ -1,0 +1,41 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+
+const root = process.cwd();
+const initial = fs.readFileSync(path.join(root, "supabase/migrations/20261229000100_initial_core.sql"), "utf8");
+const hardening = fs.readFileSync(path.join(root, "supabase/migrations/20261229000200_queue_security_storage.sql"), "utf8");
+const enqueue = fs.readFileSync(path.join(root, "supabase/functions/enqueue-build/index.ts"), "utf8");
+
+function check(name: string, condition: unknown) {
+  assert.ok(condition, name);
+  process.stdout.write(`PASS ${name}\n`);
+}
+
+check("all database functions use paired PostgreSQL dollar quotes",
+  (initial.match(/as \$\$/g) || []).length === (initial.match(/^\$\$;$/gm) || []).length
+  && (hardening.match(/as \$\$/g) || []).length === (hardening.match(/^\$\$;$/gm) || []).length);
+check("tenant tables have RLS enabled",
+  ["motaweri_profiles", "motaweri_projects", "motaweri_jobs", "motaweri_messages", "motaweri_artifacts"]
+    .every((table) => new RegExp(`alter table public\\.${table} enable row level security`, "i").test(initial)));
+check("worker claim is atomic and skips locked jobs",
+  /for update skip locked/i.test(initial) && /motaweri_claim_next_job/.test(initial));
+check("raw lease token is hashed before persistence",
+  /digest\(raw_token, 'sha256'\)/i.test(initial) && /lease_token_hash/.test(initial));
+check("worker RPCs are not executable by client roles",
+  /revoke all on function public\.motaweri_claim_next_job\(text\) from public, anon, authenticated/i.test(initial)
+  && /grant execute on function public\.motaweri_claim_next_job\(text\) to service_role/i.test(initial));
+check("clients cannot promote a new project to VIP or OWNER",
+  /assigned_to_role = 'REGULAR_CLIENT'/i.test(hardening));
+check("source and artifact storage bucket is private",
+  /values \(\s*'motaweri-private',\s*'motaweri-private',\s*false/is.test(hardening));
+check("storage object policies scope paths to authenticated user",
+  (hardening.match(/storage\.foldername\(name\)\)\[1\] = auth\.uid\(\)::text/gi) || []).length >= 3);
+check("expired worker leases are re-queued or failed at attempt limit",
+  /attempts < max_attempts then 'BUILD_QUEUED' else 'FAILED'/i.test(hardening));
+check("enqueue function verifies bearer identity and project ownership",
+  /auth\.getUser\(\)/.test(enqueue) && /project\.owner_id !== authData\.user\.id/.test(enqueue));
+check("enqueue validates archive SHA-256 and scoped storage path",
+  /\^\[a-f0-9\]\{64\}\$/.test(enqueue) && /expectedPrefix/.test(enqueue));
+check("enqueue does not claim background execution before worker deployment",
+  /Background execution is not enabled until the worker is deployed/.test(enqueue));
