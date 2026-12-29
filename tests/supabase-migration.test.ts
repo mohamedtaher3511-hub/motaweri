@@ -55,7 +55,7 @@ check("Supabase worker claims jobs with service credentials and short-lived sour
   && supabaseWorker.includes("signedStorageUrl(sourcePath, 60 * 60)"));
 check("Supabase worker verifies stored artifacts before registering them",
   supabaseWorker.includes("motaweri-private")
-  && supabaseWorker.includes("Uploaded artifact failed SHA-256 read-back verification")
+  && supabaseWorker.includes("Stored artifact failed SHA-256 read-back verification")
   && supabaseWorker.includes("verified: true"));
 check("Supabase worker sends progress, completion, and failure through lease RPCs",
   supabaseWorker.includes("motaweri_update_job_progress")
