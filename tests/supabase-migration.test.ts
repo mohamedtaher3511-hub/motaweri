@@ -8,6 +8,7 @@ const hardening = fs.readFileSync(path.join(root, "supabase/migrations/202612290
 const rolePolicy = fs.readFileSync(path.join(root, "supabase/migrations/20261229000300_project_role_insert_policy.sql"), "utf8");
 const projectCreation = fs.readFileSync(path.join(root, "supabase/migrations/20261229000400_secure_project_creation.sql"), "utf8");
 const enqueue = fs.readFileSync(path.join(root, "supabase/functions/enqueue-build/index.ts"), "utf8");
+const createProject = fs.readFileSync(path.join(root, "supabase/functions/create-project/index.ts"), "utf8");
 
 function check(name: string, condition: unknown) {
   assert.ok(condition, name);
@@ -50,6 +51,14 @@ check("storage object policies scope paths to authenticated user",
   (hardening.match(/storage\.foldername\(name\)\)\[1\] = auth\.uid\(\)::text/gi) || []).length >= 3);
 check("expired worker leases are re-queued or failed at attempt limit",
   /attempts < max_attempts then 'BUILD_QUEUED' else 'FAILED'/i.test(hardening));
+check("create-project function authenticates the caller and uses the trusted database RPC",
+  /auth\.getUser\(\)/.test(createProject)
+  && /client\.rpc\("motaweri_create_project"/.test(createProject)
+  && !/SUPABASE_SERVICE_ROLE_KEY/.test(createProject));
+check("create-project validates input and handles exhausted free trials",
+  /title\.length > 120/.test(createProject)
+  && /description\.length > 10000/.test(createProject)
+  && /error\.code === "23505"/.test(createProject));
 check("enqueue function verifies bearer identity and project ownership",
   /auth\.getUser\(\)/.test(enqueue) && /project\.owner_id !== authData\.user\.id/.test(enqueue));
 check("enqueue validates archive SHA-256 and scoped storage path",
