@@ -166,11 +166,20 @@ check("frontend uses Supabase password auth and does not auto-select demo users"
   && supabaseUi.includes("motaweri.supabase.session.v1")
   && appEntry.includes("<SupabaseWorkspace />")
   && appEntry.includes("config?.enabled === true"));
-check("Supabase workspace uses authenticated v2 project and message APIs",
-  supabaseUi.includes("/api/v2/me")
-  && supabaseUi.includes("/api/v2/projects")
-  && supabaseUi.includes("/messages")
-  && supabaseUi.includes("Authorization: `Bearer ${session.access_token}`"));
+check("Supabase workspace reads identity, projects, specs, messages, jobs, and artifacts through authenticated Edge Function",
+  supabaseUi.includes("workspaceEndpoint('identity')")
+  && supabaseUi.includes("workspaceEndpoint('projects')")
+  && supabaseUi.includes("workspaceEndpoint('spec', selected.id)")
+  && supabaseUi.includes("workspaceEndpoint('messages', selected.id)")
+  && supabaseUi.includes("workspaceEndpoint('jobs', selected.id)")
+  && supabaseUi.includes("workspaceEndpoint('artifacts', selected.id)")
+  && supabaseUi.includes("Authorization: `Bearer ${session.access_token}`")
+  && supabaseUi.includes("apikey: config?.anonKey"));
+check("workspace Edge Function config is public at gateway but enforces user JWT for private views",
+  read("supabase/config.toml").includes("[functions.workspace-read]")
+  && read("supabase/config.toml").includes("verify_jwt = false")
+  && workspaceRead.includes('authorization.startsWith("Bearer ")')
+  && workspaceRead.includes("auth.getUser()"));
 check("enqueue dispatches a GitHub worker and retries transient API failures without losing the durable job",
   enqueue.includes("MOTAWERI_GITHUB_TOKEN")
   && enqueue.includes("MOTAWERI_GITHUB_REPOSITORY")
