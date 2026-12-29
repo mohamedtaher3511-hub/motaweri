@@ -68,7 +68,7 @@ create table if not exists public.motaweri_projects (
 );
 
 create or replace function public.motaweri_protect_project_privileges()
-returns trigger language plpgsql as $
+returns trigger language plpgsql as $$
 begin
   if auth.role() <> 'service_role' then
     if new.owner_id is distinct from old.owner_id
@@ -81,7 +81,7 @@ begin
   end if;
   return new;
 end;
-$;
+$$;
 
 drop trigger if exists motaweri_projects_protect on public.motaweri_projects;
 create trigger motaweri_projects_protect before update on public.motaweri_projects
@@ -246,7 +246,7 @@ create or replace function public.motaweri_claim_next_job(p_worker_name text)
 returns table(job public.motaweri_jobs, lease_token text)
 language plpgsql security definer
 set search_path = public
-as $
+as $$
 declare
   claimed public.motaweri_jobs;
   raw_token text;
@@ -279,12 +279,12 @@ begin
   lease_token := raw_token;
   return next;
 end;
-$;
+$$;
 
 create or replace function public.motaweri_renew_job_lease(p_job_id text, p_lease_token text)
 returns boolean language plpgsql security definer
 set search_path = public
-as $
+as $$
 begin
   if auth.role() <> 'service_role' then
     raise exception 'service role required';
@@ -297,7 +297,7 @@ begin
     and status in ('BUILDING','TESTING');
   return found;
 end;
-$;
+$$;
 
 revoke all on function public.motaweri_claim_next_job(text) from public, anon, authenticated;
 grant execute on function public.motaweri_claim_next_job(text) to service_role;
