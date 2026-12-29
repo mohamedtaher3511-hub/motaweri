@@ -137,10 +137,13 @@ check("server exposes Supabase JWT routes for identity, projects, messages, and 
   && api.includes("/api/v2/projects")
   && api.includes("/api/v2/projects/:projectId/messages")
   && api.includes("/api/v2/projects/:projectId/builds"));
-check("server Supabase gateway uses caller JWT and public anon key only",
+check("Supabase gateway authenticates clients with caller JWT and keeps privileged writes server-only",
   gateway.includes("/auth/v1/user")
   && gateway.includes("SUPABASE_ANON_KEY")
-  && !gateway.includes("SUPABASE_SERVICE_ROLE_KEY"));
+  && gateway.includes("SUPABASE_SERVICE_ROLE_KEY")
+  && gateway.includes('sender: "BANJAR"')
+  && serverApp.includes("createSupabaseBanjarMessage")
+  && serverApp.includes("BanjarAgent.generateConsultationQuestions"));
 check("enqueue validates bearer identity, ownership, digest, and scoped storage path",
   enqueue.includes("auth.getUser()")
   && enqueue.includes("project.owner_id !== authData.user.id")
