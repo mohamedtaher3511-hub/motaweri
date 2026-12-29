@@ -40,7 +40,9 @@ npm run worker
 
 Keep `SUPABASE_SERVICE_ROLE_KEY` only in the worker's server-side secret environment. Never put it in Vite variables, browser code, an APK, or a client-visible configuration file. The worker can claim only platforms reported by its Docker capability detection. It verifies source archive hashes, uploads artifacts to the private bucket, reads them back to verify SHA-256, and uses lease-checked database RPCs for progress and completion.
 
-The queue survives app closure and network disconnection because its state is in Postgres. **Execution still requires a worker process to be running somewhere with Docker.** The queue does not create a free, always-on computer by itself. A local computer can act as a worker only while it remains powered on and connected; a hosted runner is temporary and subject to its runtime and free-minute limits.
+The queue survives app closure and network disconnection because its state is in Postgres. The enqueue Edge Function can dispatch the new `.github/workflows/supabase-build-worker.yml` workflow through GitHub's `repository_dispatch` API. Configure the Supabase Edge Function secrets `MOTAWERI_GITHUB_TOKEN` (a token with repository Contents: write permission), `MOTAWERI_GITHUB_REPOSITORY` (`owner/repo`), and `MOTAWERI_ALLOWED_ORIGIN` (the exact frontend origin). Configure the GitHub Actions repository secrets `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY`. The service-role key is used only inside the ephemeral worker stack and must never be exposed to clients.
+
+The hosted worker runs until the durable queue is idle or the GitHub Actions job reaches its six-hour limit. It can continue after the MOTAWERI app closes or the user's device disconnects, but it is not an always-on machine. Availability and cost depend on the repository's GitHub Actions quota and runner eligibility; no paid cloud host is required by this workflow, but usage beyond included limits is not guaranteed to be free.
 
 ## Required integration work before launch
 
