@@ -225,3 +225,95 @@ export async function createSupabaseBanjarMessage(
   if (!rows[0]) throw new SupabaseGatewayError(502, "BANJAR response was not returned by Supabase");
   return rows[0];
 }
+
+
+export interface SupabaseProjectSpecRow {
+  project_id: string;
+  user_id: string;
+  answers: Record<string, string>;
+  spec: Record<string, unknown>;
+  status: "PRD_READY" | "APPROVED";
+  approved_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+async function supabaseAdminRequest<T>(route: string, init: RequestInit = {}): Promise<T> {
+  const url = process.env.SUPABASE_URL?.trim().replace(/\\/+$/, "");
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (!url || !serviceKey) {
+    throw new SupabaseGatewayError(503, "Trusted Supabase server access is not configured");
+  }
+  const response = await fetch(`${url}${route}`, {
+    ...init,
+    headers: {
+      apikey: serviceKey,
+      Authorization: `Bearer ${serviceKey}`,
+      "Content-Type": "application/json",
+      ...(init.headers || {}),
+    },
+  });
+  const raw = await response.text();
+  let data: any = null;
+  try { data = raw ? JSON.parse(raw) : null; } catch { data = null; }
+  if (!response.ok) {
+    throw new SupabaseGatewayError(response.status, "Trusted Supabase operation failed");
+  }
+  return data as T;
+}
+
+export async function getSupabaseProjectSpec(projectId: string): Promise<SupabaseProjectSpecRow | null> {
+  const query = new URLSearchParams({
+    select: "*",
+    project_id: `eq.${projectId}`,
+    limit: "1",
+  });
+  const rows = await supabaseAdminRequest<SupabaseProjectSpecRow[]>(
+    `/rest/v1/motaweri_project_specs?${query.toString()}`,
+  );
+  return rows[0] || null;
+}
+
+export async function saveSupabaseProjectSpec(input: {
+  projectId: string;
+  userId: string;
+  answers: Record<string, string>;
+  spec: Record<string, unknown>;
+}): Promise<SupabaseProjectSpecRow> {
+  const query = new URLSearchParams({ on_conflict: "project_id", select: "*" });
+  const rows = await supabaseAdminRequest<SupabaseProjectSpecRow[]>(
+    `/rest/v1/motaweri_project_specs?${query.toString()}`,
+    {
+      method: "POST",
+      headers: { Prefer: "resolution=merge-duplicates,return=representation" },
+      body: JSON.stringify({
+        project_id: input.projectId,
+        user_id: input.userId,
+        answers: input.answers,
+        spec: input.spec,
+        status: "PRD_READY",
+        approved_at: null,
+      }),
+    },
+  );
+  if (!rows[0]) throw new SupabaseGatewayError(502, "BANJAR PRD was not persisted");
+  return rows[0];
+}
+
+export async function approveSupabaseProjectSpec(projectId: string): Promise<SupabaseProjectSpecRow> {
+  const query = new URLSearchParams({
+    project_id: `eq.${projectId}`,
+    status: "eq.PRD_READY",
+    select: "*",
+  });
+  const rows = await supabaseAdminRequest<SupabaseProjectSpecRow[]>(
+    `/rest/v1/motaweri_project_specs?${query.toString()}`,
+    {
+      method: "PATCH",
+      headers: { Prefer: "return=representation" },
+      body: JSON.stringify({ status: "APPROVED", approved_at: new Date().toISOString() }),
+    },
+  );
+  if (!rows[0]) throw new SupabaseGatewayError(409, "Generate a PRD before approving it");
+  return rows[0];
+}
