@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Bot, LogOut, Plus, Send, Globe, Smartphone, RefreshCw, LockKeyhole } from 'lucide-react';
+import { Bot, LogOut, Plus, Send, RefreshCw, LockKeyhole } from 'lucide-react';
 import type { UserAccount, Project, ChatMessage, PlatformType } from '../types.ts';
 
 interface PublicAuthConfig { enabled: boolean; url?: string; anonKey?: string }
