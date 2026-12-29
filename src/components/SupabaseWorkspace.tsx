@@ -103,7 +103,7 @@ export const SupabaseWorkspace: React.FC = () => {
       throw new Error('انتهت الجلسة؛ سجّل الدخول مرة أخرى');
     }
     return readJson<T>(response);
-  }, [session]);
+  }, [session, config?.anonKey]);
 
   const loadWorkspace = useCallback(async () => {
     if (!session) return;
@@ -124,9 +124,9 @@ export const SupabaseWorkspace: React.FC = () => {
     if (publicUrl && publicAnonKey) {
       setConfig({ enabled: true, url: publicUrl, anonKey: publicAnonKey });
     } else {
-      // Preserve the self-hosted Express configuration path until a static deployment
-      // supplies the public Vite variables at build time.
-      void fetch('/api/v2/auth/config')
+      // Public Supabase configuration is served by the Edge Function, so
+      // static hosting does not need the legacy Express auth-config route.
+      void fetch(workspaceEndpoint('config'))
         .then((response) => readJson<PublicAuthConfig>(response))
         .then((value) => { if (active) setConfig(value); })
         .catch((reason) => {
