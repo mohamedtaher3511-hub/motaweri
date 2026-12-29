@@ -28,6 +28,7 @@ jobs:
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
       MOTAWERI_GITHUB_TOKEN: ${{ secrets.MOTAWERI_GITHUB_TOKEN }}
       MOTAWERI_ALLOWED_ORIGIN: ${{ secrets.MOTAWERI_ALLOWED_ORIGIN }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       PROJECT_REF: ${{ inputs.project_ref }}
 
     steps:
@@ -38,7 +39,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for name in SUPABASE_ACCESS_TOKEN SUPABASE_DB_PASSWORD SUPABASE_ANON_KEY SUPABASE_SERVICE_ROLE_KEY MOTAWERI_GITHUB_TOKEN MOTAWERI_ALLOWED_ORIGIN PROJECT_REF; do
+          for name in SUPABASE_ACCESS_TOKEN SUPABASE_DB_PASSWORD SUPABASE_ANON_KEY SUPABASE_SERVICE_ROLE_KEY MOTAWERI_GITHUB_TOKEN MOTAWERI_ALLOWED_ORIGIN GEMINI_API_KEY PROJECT_REF; do
             if [[ -z "${!name:-}" ]]; then
               echo "::error::Missing required GitHub Actions secret or input: $name"
               exit 1
