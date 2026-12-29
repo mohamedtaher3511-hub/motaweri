@@ -119,8 +119,52 @@ async function processOne(): Promise<boolean> {
       },
     });
     if (!completed) throw new Error('Supabase rejected source generation completion because the lease expired or changed');
+
+    // Read the stored bytes back and verify the digest before creating a build job.
+    const readBack = await fetch(`${supabaseUrl}/storage/v1/object/motaweri-private/${encoded}`, {
+      headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` },
+    });
+    if (!readBack.ok) throw new Error('Generated source archive could not be read back from private storage');
+    const storedBytes = Buffer.from(await readBack.arrayBuffer());
+    const storedDigest = crypto.createHash('sha256').update(storedBytes).digest('hex');
+    if (storedDigest !== digest) throw new Error('Stored generated source archive failed SHA-256 verification');
+
+    const buildJobId = crypto.randomUUID();
+    const queuedBuild = await rpc<string>('motaweri_enqueue_build', {
+      p_job_id: buildJobId,
+      p_project_id: task.project_id,
+      p_user_id: task.user_id,
+      p_platform: task.payload.platform,
+      p_payload: {
+        platform: task.payload.platform,
+        source_archive_path: storagePath,
+        source_sha256: digest,
+      },
+    });
+    if (queuedBuild !== buildJobId) throw new Error('Supabase returned an invalid build job id');
+
+    // Dispatch the existing isolated compile worker. The durable build job remains
+    // queued if GitHub dispatch is unavailable and can be retried independently.
+    const githubToken = (process.env.MOTAWERI_GITHUB_TOKEN || '').trim();
+    const repository = (process.env.MOTAWERI_GITHUB_REPOSITORY || '').trim();
+    let buildDispatched = false;
+    if (githubToken && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) {
+      const dispatch = await fetch(`https://api.github.com/repos/${repository}/dispatches`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${githubToken}`,
+          Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2022-11-28',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ event_type: 'motaweri-build-queued', client_payload: { jobId: buildJobId } }),
+      });
+      buildDispatched = dispatch.status === 204;
+      if (!buildDispatched) process.stderr.write(`BUILD_DISPATCH_PENDING job=${buildJobId} http=${dispatch.status}\n`);
+    }
+
     fs.rmSync(archivePath, { force: true });
-    process.stdout.write(`SOURCE_READY task=${task.id} files=${generated.files.length} sha256=${digest}\n`);
+    process.stdout.write(`SOURCE_READY task=${task.id} buildJob=${buildJobId} dispatched=${buildDispatched} files=${generated.files.length} sha256=${digest}\n`);
     return true;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
