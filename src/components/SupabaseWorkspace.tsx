@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Bot, LogOut, Plus, Send, RefreshCw, LockKeyhole } from 'lucide-react';
-import type { UserAccount, Project, ChatMessage, PlatformType } from '../types.ts';
+import type { UserAccount, Project, ChatMessage, PlatformType, ProjectSpec } from '../types.ts';
 
 interface PublicAuthConfig { enabled: boolean; url?: string; anonKey?: string }
 interface Session { access_token: string; refresh_token?: string; user: { id: string; email?: string; user_metadata?: { name?: string } } }
@@ -32,6 +32,12 @@ export const SupabaseWorkspace: React.FC = () => {
   const [newDescription, setNewDescription] = useState('');
   const [newPlatform, setNewPlatform] = useState<PlatformType>('ANDROID');
   const [messageText, setMessageText] = useState('');
+  const [prdAnswers, setPrdAnswers] = useState('');
+  const [projectSpec, setProjectSpec] = useState<{
+    spec: ProjectSpec;
+    status: 'PRD_READY' | 'APPROVED';
+    approved_at: string | null;
+  } | null>(null);
 
   const api = useCallback(async <T,>(route: string, init: RequestInit = {}): Promise<T> => {
     if (!session?.access_token) throw new Error('سجّل الدخول أولاً');
@@ -80,6 +86,22 @@ export const SupabaseWorkspace: React.FC = () => {
     if (!session) return;
     void loadWorkspace().catch((reason) => setError(reason instanceof Error ? reason.message : 'تعذر تحميل المشاريع'));
   }, [session?.access_token, loadWorkspace]);
+
+  useEffect(() => {
+    if (!session || !selected) { setProjectSpec(null); return; }
+    let active = true;
+    void api<{
+      project_id: string;
+      spec: ProjectSpec;
+      status: 'PRD_READY' | 'APPROVED';
+      approved_at: string | null;
+    } | null>(`/api/v2/projects/${encodeURIComponent(selected.id)}/spec`)
+      .then((row) => { if (active) setProjectSpec(row ? {
+        spec: row.spec, status: row.status, approved_at: row.approved_at,
+      } : null); })
+      .catch((reason) => { if (active) setError(reason instanceof Error ? reason.message : 'تعذر تحميل وثيقة PRD'); });
+    return () => { active = false; };
+  }, [api, selected?.id, session?.access_token]);
 
   useEffect(() => {
     if (!session || !selected) { setMessages([]); return; }
@@ -156,9 +178,43 @@ export const SupabaseWorkspace: React.FC = () => {
     finally { setBusy(false); }
   };
 
+  const generatePrd = async () => {
+    if (!selected || !prdAnswers.trim()) return;
+    setBusy(true); setError('');
+    try {
+      const result = await api<{
+        spec: { spec: ProjectSpec; status: 'PRD_READY' | 'APPROVED'; approved_at: string | null };
+        message: ChatMessage;
+      }>(`/api/v2/projects/${encodeURIComponent(selected.id)}/spec`, {
+        method: 'POST',
+        body: JSON.stringify({ answers: { customerNotes: prdAnswers.trim() } }),
+      });
+      setProjectSpec(result.spec);
+      setMessages((items) => [...items, result.message]);
+      setPrdAnswers('');
+      setNotice('جهّز BANJAR وثيقة PRD. راجعها واعتمدها قبل البناء.');
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'تعذر إنشاء وثيقة PRD'); }
+    finally { setBusy(false); }
+  };
+
+  const approvePrd = async () => {
+    if (!selected || !projectSpec || projectSpec.status !== 'PRD_READY') return;
+    setBusy(true); setError('');
+    try {
+      const result = await api<{
+        spec: { spec: ProjectSpec; status: 'PRD_READY' | 'APPROVED'; approved_at: string | null };
+        message: ChatMessage;
+      }>(`/api/v2/projects/${encodeURIComponent(selected.id)}/spec/approve`, { method: 'POST' });
+      setProjectSpec(result.spec);
+      setMessages((items) => [...items, result.message]);
+      setNotice('تم اعتماد PRD. الخطوة التالية رفع ملفات المصدر قبل إرسال مهمة البناء.');
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'تعذر اعتماد PRD'); }
+    finally { setBusy(false); }
+  };
+
   const signOut = () => {
     localStorage.removeItem(SESSION_KEY);
-    setSession(null); setIdentity(null); setProjects([]); setSelected(null); setMessages([]);
+    setSession(null); setIdentity(null); setProjects([]); setSelected(null); setMessages([]); setProjectSpec(null);
     setNotice('تم تسجيل الخروج من هذا الجهاز.');
   };
 
@@ -199,7 +255,27 @@ export const SupabaseWorkspace: React.FC = () => {
           </form>
         </aside>
         <section className="flex min-h-[65vh] flex-col rounded-2xl border border-slate-800 bg-slate-900">
-          {selected ? <><div className="border-b border-slate-800 p-4"><h2 className="font-bold text-lg">{selected.title}</h2><p className="text-sm text-slate-400">{selected.description}</p></div><div className="flex-1 space-y-3 overflow-y-auto p-4">{messages.map((message) => <div key={message.id} className={`max-w-[85%] rounded-2xl p-3 ${message.sender === 'USER' ? 'mr-auto bg-sky-950/70' : 'ml-auto bg-slate-800'}`}><p className="mb-1 text-xs text-amber-300">{message.sender}</p><p className="whitespace-pre-wrap text-sm">{message.text}</p></div>)}{messages.length === 0 && <p className="text-center text-sm text-slate-500">ابدأ المحادثة بإرسال متطلبات مشروعك.</p>}</div><form onSubmit={sendMessage} className="flex gap-2 border-t border-slate-800 p-3"><input value={messageText} onChange={(e) => setMessageText(e.target.value)} placeholder="اكتب رسالتك..." className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-slate-950 p-3 text-sm"/><button disabled={busy || !messageText.trim()} className="rounded-xl bg-amber-500 px-4 text-slate-950 disabled:opacity-50"><Send size={18}/></button></form></> : <div className="grid flex-1 place-items-center p-8 text-center"><div><Bot className="mx-auto mb-3 text-amber-400" size={42}/><h2 className="font-bold">مرحباً بك في مُطوّري</h2><p className="mt-2 text-sm text-slate-400">أنشئ مشروعك الأول من القائمة.</p></div></div>}
+          {selected ? <><div className="border-b border-slate-800 p-4"><h2 className="font-bold text-lg">{selected.title}</h2><p className="text-sm text-slate-400">{selected.description}</p></div><div className="flex-1 space-y-3 overflow-y-auto p-4">{messages.map((message) => <div key={message.id} className={`max-w-[85%] rounded-2xl p-3 ${message.sender === 'USER' ? 'mr-auto bg-sky-950/70' : 'ml-auto bg-slate-800'}`}><p className="mb-1 text-xs text-amber-300">{message.sender}</p><p className="whitespace-pre-wrap text-sm">{message.text}</p></div>)}{messages.length === 0 && <p className="text-center text-sm text-slate-500">ابدأ المحادثة بإرسال متطلبات مشروعك.</p>}</div>
+            <div className="border-t border-slate-800 p-4 space-y-3">
+              <h3 className="font-bold text-amber-300">استكمال استشارة BANJAR</h3>
+              <textarea value={prdAnswers} onChange={(e) => setPrdAnswers(e.target.value)} rows={3} maxLength={5000}
+                placeholder="اكتب إجاباتك وتفاصيل المتطلبات التي تريدها في وثيقة PRD..."
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 p-3 text-sm"/>
+              <button type="button" disabled={busy || !prdAnswers.trim()} onClick={() => void generatePrd()}
+                className="w-full rounded-xl bg-sky-700 p-3 font-bold disabled:opacity-50">إنشاء وثيقة PRD للمراجعة</button>
+              {projectSpec && <div className="rounded-xl border border-slate-700 bg-slate-950 p-4 space-y-2">
+                <div className="flex items-center justify-between gap-2"><b>وثيقة المتطلبات: {projectSpec.spec.appName}</b>
+                  <span className={projectSpec.status === 'APPROVED' ? 'text-emerald-300 text-xs' : 'text-amber-300 text-xs'}>{projectSpec.status === 'APPROVED' ? 'معتمدة' : 'بانتظار اعتمادك'}</span></div>
+                <p className="text-sm text-slate-300">{projectSpec.spec.summary}</p>
+                <p className="text-xs text-slate-400">المعمارية: {projectSpec.spec.architecture}</p>
+                <ul className="list-disc pr-5 text-sm text-slate-300">{projectSpec.spec.features.map((feature, index) => <li key={index}>{feature}</li>)}</ul>
+                <p className="text-xs text-slate-500">مصدر التوليد: {projectSpec.spec.generationOrigin === 'fallback' ? 'قالب احتياطي' : 'AI'}</p>
+                {projectSpec.status === 'PRD_READY' && <button type="button" disabled={busy} onClick={() => void approvePrd()}
+                  className="w-full rounded-xl bg-emerald-700 p-3 font-bold disabled:opacity-50">اعتماد وثيقة PRD</button>}
+                {projectSpec.status === 'APPROVED' && <p className="text-sm text-emerald-300">تم الاعتماد. لا يبدأ البناء قبل رفع أرشيف المصدر والتحقق منه.</p>}
+              </div>}
+            </div>
+            <form onSubmit={sendMessage} className="flex gap-2 border-t border-slate-800 p-3"><input value={messageText} onChange={(e) => setMessageText(e.target.value)} placeholder="اكتب رسالتك..." className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-slate-950 p-3 text-sm"/><button disabled={busy || !messageText.trim()} className="rounded-xl bg-amber-500 px-4 text-slate-950 disabled:opacity-50"><Send size={18}/></button></form> : <div className="grid flex-1 place-items-center p-8 text-center"><div><Bot className="mx-auto mb-3 text-amber-400" size={42}/><h2 className="font-bold">مرحباً بك في مُطوّري</h2><p className="mt-2 text-sm text-slate-400">أنشئ مشروعك الأول من القائمة.</p></div></div>}
         </section>
         {(error || notice) && <div className={`md:col-span-2 rounded-xl p-3 text-sm ${error ? 'bg-rose-950/50 text-rose-300' : 'bg-emerald-950/50 text-emerald-300'}`}>{error || notice}</div>}
       </main>
