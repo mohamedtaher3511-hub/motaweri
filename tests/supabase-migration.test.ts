@@ -253,4 +253,25 @@ check("workspace exposes pause/resume only for queued or paused jobs",
   && supabaseUi.includes("changeJobState('pause')")
   && supabaseUi.includes("changeJobState('resume')"));
 
+check("VIP quote issuance is restricted to owner and targets VIP projects",
+  serverApp.includes("/api/v2/projects/:projectId/quote")
+  && serverApp.includes("identity.role !== 'OWNER'")
+  && serverApp.includes("project.assigned_to_role !== 'VIP_CLIENT'")
+  && serverApp.includes("setSupabaseProjectQuote"));
+check("VIP quote approval is restricted to the authenticated VIP project owner",
+  serverApp.includes("/api/v2/projects/:projectId/quote/approve")
+  && serverApp.includes("identity.role !== 'VIP_CLIENT'")
+  && serverApp.includes("project.owner_id !== identity.id")
+  && serverApp.includes("approved: true"));
+check("VIP quote writes use the server-only Supabase service-role gateway",
+  gateway.includes("setSupabaseProjectQuote")
+  && gateway.includes("supabaseAdminRequest")
+  && gateway.includes('assigned_to_role: "eq.VIP_CLIENT"')
+  && !supabaseUi.includes("SUPABASE_SERVICE_ROLE_KEY"));
+check("Supabase workspace displays VIP quote and exposes owner issue/client approval actions",
+  supabaseUi.includes("issueVipQuote")
+  && supabaseUi.includes("approveVipQuote")
+  && supabaseUi.includes("الموافقة على عرض السعر")
+  && supabaseUi.includes("إرسال عرض السعر للعميل"));
+
 process.stdout.write("Supabase migration and API checks completed.\n");
