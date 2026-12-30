@@ -322,6 +322,10 @@ check("BANJAR generation claims are atomic and store only hashed lease tokens",
   banjarGeneration.includes("for update skip locked")
   && banjarGeneration.includes("digest(raw_token, 'sha256')")
   && banjarGeneration.includes("motaweri_claim_generation_task"));
+check("BANJAR generation worker renews its lease while AI generation and archive verification run",
+  generationWorker.includes("motaweri_renew_generation_lease")
+  && generationWorker.includes("setInterval")
+  && generationWorker.includes("clearInterval"));
 check("BANJAR generation heartbeat and completion reject expired or invalid leases",
   banjarGeneration.includes("motaweri_renew_generation_lease")
   && banjarGeneration.includes("motaweri_complete_generation")
