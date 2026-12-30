@@ -182,6 +182,11 @@ check("workspace Edge Function config is public at gateway but enforces user JWT
   && read("supabase/config.toml").includes("verify_jwt = false")
   && workspaceRead.includes('authorization.startsWith("Bearer ")')
   && workspaceRead.includes("auth.getUser()"));
+check("Supabase workspace exposes and polls tenant-scoped BANJAR generation status",
+  workspaceRead.includes('view === "generation"')
+  && workspaceRead.includes('motaweri_generation_tasks')
+  && supabaseUi.includes("workspaceEndpoint('generation', selected.id)")
+  && supabaseUi.includes("حالة توليد BANJAR"));
 check("frontend creates projects and queues BANJAR generation through Supabase Edge Functions",
   supabaseUi.includes("'/functions/v1/create-project'")
   && supabaseUi.includes("`/functions/v1/enqueue-generation`")
