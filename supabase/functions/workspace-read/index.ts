@@ -29,7 +29,7 @@ Deno.serve(async (req: Request) => {
   const url = new URL(req.url);
   const view = url.searchParams.get("view") || "";
   const projectId = url.searchParams.get("projectId") || "";
-  if (!["config", "identity", "projects", "spec", "messages", "jobs", "artifacts"].includes(view)) {
+  if (!["config", "identity", "projects", "spec", "messages", "jobs", "generation", "artifacts"].includes(view)) {
     return json(400, { error: "Unsupported workspace view" }, origin);
   }
 
@@ -86,6 +86,13 @@ Deno.serve(async (req: Request) => {
     const { data, error } = await client.from("motaweri_jobs").select("id,status,progress_percent,current_step_message,last_error,created_at,updated_at").eq("project_id", projectId).order("created_at", { ascending: false }).limit(10);
     if (error) return json(500, { error: "Could not load project jobs" }, origin);
     return json(200, data || [], origin);
+  }
+  if (view === "generation") {
+    const { data, error } = await client.from("motaweri_generation_tasks")
+      .select("id,status,attempts,max_attempts,last_error,build_job_id,created_at,updated_at")
+      .eq("project_id", projectId).order("created_at", { ascending: false }).limit(1);
+    if (error) return json(500, { error: "Could not load BANJAR generation status" }, origin);
+    return json(200, data?.[0] || null, origin);
   }
   const { data, error } = await client.from("motaweri_artifacts").select("id,project_id,job_id,kind,file_name,size_bytes,sha256,verified,signed,created_at").eq("project_id", projectId).order("created_at", { ascending: false });
   if (error) return json(500, { error: "Could not load project artifacts" }, origin);
