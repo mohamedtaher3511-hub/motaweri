@@ -85,6 +85,7 @@ jobs:
             "MOTAWERI_GITHUB_TOKEN=$MOTAWERI_GITHUB_TOKEN" \
             "MOTAWERI_GITHUB_REPOSITORY=mohamedtaher3511-hub/motaweri" \
             "MOTAWERI_ALLOWED_ORIGIN=$MOTAWERI_ALLOWED_ORIGIN" \
+            "GEMINI_API_KEY=$GEMINI_API_KEY" \
             --project-ref "$PROJECT_REF" \
             --yes
 
