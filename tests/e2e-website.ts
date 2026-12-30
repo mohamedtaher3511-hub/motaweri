@@ -632,6 +632,14 @@ async function run() {
       verificationMode: finalJob.testReport.verificationMode,
     };
 
+    const artifactDir = process.env.E2E_ARTIFACT_DIR?.trim();
+    if (artifactDir) {
+      fs.mkdirSync(artifactDir, { recursive: true });
+      fs.copyFileSync(verifyTarPath, path.join(artifactDir, 'website-dist.tar.gz'));
+      fs.writeFileSync(path.join(artifactDir, 'e2e-summary.json'), JSON.stringify(summary, null, 2), 'utf8');
+      log(`Saved verified WEBSITE_DIST archive and summary to ${artifactDir}.`);
+    }
+
     console.log('\n=== MOTAWERI WEBSITE E2E RESULT ===');
     console.log(JSON.stringify(summary, null, 2));
     console.log('=== END RESULT ===');
