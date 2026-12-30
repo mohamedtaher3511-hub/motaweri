@@ -28,9 +28,9 @@ The existing build worker remains responsible only for compiling a verified sour
    lease token stored as a hash.
 3. GitHub Actions receives a `motaweri-generation-queued` repository dispatch and starts a
    short-lived generation runner. The runner reads only the task it has atomically claimed.
-4. The runner invokes the existing BANJAR generation/validation logic in a Node environment. The
-   Gemini key is read only from a GitHub Actions secret and is never placed in generated files,
-   logs, browser configuration, or task payloads.
+4. The runner invokes the existing BANJAR source-generation/validation logic in a Node environment.
+   The Gemini key is read only from a GitHub Actions secret for source generation and is never
+   placed in generated files, logs, browser configuration, or task payloads.
 5. The runner packages validated files, computes SHA-256 from the exact archive bytes, and uploads
    the archive to the private `motaweri-private` bucket under
    `<user-id>/<project-id>/<generation-id>/source.tar.gz`.
@@ -68,8 +68,10 @@ The existing build worker remains responsible only for compiling a verified sour
 5. Add CI coverage for RLS boundaries, duplicate requests, expired leases, dispatch retries,
    archive digest mismatch, unsafe paths, secret rejection, and the complete generation-to-build
    handoff.
-6. Only after these checks pass, update the frontend to use the generation Edge Function and
-   remove its dependency on the Express generation routes.
+6. The Supabase workspace frontend now uses Edge Functions for chat consultation, VIP quote
+   issue/approval, PRD generation/approval, source-generation enqueue, queue controls, and private
+   artifact downloads. The older Express API routes remain for compatibility but are no longer
+   called by `SupabaseWorkspace`.
 
 ## Explicit non-goals
 
@@ -78,3 +80,19 @@ The existing build worker remains responsible only for compiling a verified sour
   account quotas and platform limits.
 - Do not deploy or change the Supabase project as part of CI.
 - Do not merge this branch into `main` without owner approval.
+
+## Supabase workspace actions
+
+- `workspace-read` exposes public browser configuration and tenant-scoped reads after validating
+  the caller's Supabase JWT.
+- `workspace-action` validates the caller JWT and project visibility before any action. It handles
+  consultation messages, owner-issued VIP quotes, VIP quote approval, PRD generation/approval,
+  queued-job pause/resume, and short-lived signed links for verified artifacts.
+- Gemini requests for consultation and PRD generation use the server-side `GEMINI_API_KEY`
+  Supabase Edge Function secret. No API key is returned to the browser. PRD generation fails
+  explicitly rather than saving a fabricated fallback if Gemini is unavailable or returns invalid
+  structured data.
+- The frontend no longer calls the legacy `/api/v2/projects/*` Express routes for these actions.
+- The manual and GitHub Actions Supabase deployment paths configure the Gemini Edge Function
+  secret. Production deployment still requires a real allowed website origin and the user's
+  explicit approval.
