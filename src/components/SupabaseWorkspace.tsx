@@ -281,14 +281,15 @@ export const SupabaseWorkspace: React.FC = () => {
     if (!selected) return;
     setBusy(true); setError('');
     try {
-      const result = await api<{ project: Project; message: ChatMessage }>('/functions/v1/workspace-action', {
+      const result = await api<{ project: any; message: ChatMessage }>('/functions/v1/workspace-action', {
         method: 'POST', body: JSON.stringify({
           action: 'issue-vip-quote', projectId: selected.id,
           amountUsd: Number(quoteAmount), featuresSummary: quoteSummary,
         }),
       });
-      setProjects((items) => items.map((item) => item.id === result.project.id ? result.project : item));
-      setSelected(result.project);
+      const updatedProject = mapProject(result.project);
+      setProjects((items) => items.map((item) => item.id === updatedProject.id ? updatedProject : item));
+      setSelected(updatedProject);
       setMessages((items) => [...items, result.message]);
       setNotice('تم إرسال عرض السعر إلى عميل VIP للمراجعة والموافقة.');
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'تعذر إصدار عرض السعر'); }
@@ -302,8 +303,9 @@ export const SupabaseWorkspace: React.FC = () => {
       });
         `/api/v2/projects/${encodeURIComponent(selected.id)}/quote/approve`, { method: 'POST' },
       );
-      setProjects((items) => items.map((item) => item.id === result.project.id ? result.project : item));
-      setSelected(result.project);
+      const updatedProject = mapProject(result.project);
+      setProjects((items) => items.map((item) => item.id === updatedProject.id ? updatedProject : item));
+      setSelected(updatedProject);
       setMessages((items) => [...items, result.message]);
       setNotice('تم اعتماد عرض السعر. يمكنك الآن استكمال PRD.');
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'تعذر اعتماد عرض السعر'); }
