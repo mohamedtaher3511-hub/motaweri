@@ -219,8 +219,9 @@ check("build enqueue rejects projects without an approved PRD",
   enqueue.includes('.from("motaweri_project_specs")')
   && enqueue.includes('approvedSpec.status !== "APPROVED"')
   && enqueue.includes("BANJAR PRD approval is required"));
-check("Supabase workspace supports PRD review and explicit approval",
-  supabaseUi.includes("/spec/approve")
+check("Supabase workspace supports PRD review and explicit approval through Edge Functions",
+  supabaseUi.includes("action: 'generate-prd'")
+  && supabaseUi.includes("action: 'approve-prd'")
   && supabaseUi.includes("إنشاء وثيقة PRD")
   && supabaseUi.includes("اعتماد وثيقة PRD")
   && supabaseUi.includes("projectSpec.status === 'APPROVED'"));
@@ -417,3 +418,28 @@ check("workspace action function is type-checked and deployed by both Supabase d
   read(".github/workflows/ci.yml").includes("supabase/functions/workspace-action/index.ts")
   && read(".github/workflows/deploy-supabase.yml").includes("supabase functions deploy workspace-action")
   && read("scripts/deploy-supabase.sh").includes("supabase functions deploy workspace-action"));
+
+check("workspace Edge Function handles chat, VIP quotes, and PRD lifecycle with verified JWT project access",
+  workspaceAction.includes('auth.getUser()')
+  && workspaceAction.includes('.from("motaweri_projects")')
+  && workspaceAction.includes('action === "send-message"')
+  && workspaceAction.includes('action === "issue-vip-quote"')
+  && workspaceAction.includes('action === "approve-vip-quote"')
+  && workspaceAction.includes('action === "generate-prd"')
+  && workspaceAction.includes('action === "approve-prd"'));
+check("BANJAR PRD generation uses server-side Gemini and refuses to save fabricated fallback output",
+  workspaceAction.includes("GEMINI_API_KEY")
+  && workspaceAction.includes("generateContent")
+  && workspaceAction.includes('spec.generationOrigin = "gemini"')
+  && workspaceAction.includes("No fallback PRD was saved")
+  && workspaceAction.includes('status: "PRD_READY"'));
+check("workspace UI routes chat, VIP quote, PRD generation and approval through Supabase",
+  supabaseUi.includes("action: 'send-message'")
+  && supabaseUi.includes("action: 'issue-vip-quote'")
+  && supabaseUi.includes("action: 'approve-vip-quote'")
+  && supabaseUi.includes("action: 'generate-prd'")
+  && supabaseUi.includes("action: 'approve-prd'")
+  && !supabaseUi.includes("/api/v2/projects/"));
+check("Gemini secret is configured for Supabase Edge Functions by both deployment helpers",
+  read(".github/workflows/deploy-supabase.yml").includes('"GEMINI_API_KEY=$GEMINI_API_KEY"')
+  && read("scripts/deploy-supabase.sh").includes('"GEMINI_API_KEY=$GEMINI_API_KEY"'));
