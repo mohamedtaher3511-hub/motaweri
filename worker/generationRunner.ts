@@ -80,6 +80,21 @@ async function processOne(): Promise<boolean> {
   const task = claim.task;
   const lease = claim.lease_token;
   let workspace = '';
+  let leaseLost = false;
+  const heartbeat = setInterval(() => {
+    void rpc<boolean>('motaweri_renew_generation_lease', {
+      p_task_id: task.id,
+      p_lease_token: lease,
+    }).then(renewed => {
+      if (!renewed) {
+        leaseLost = true;
+        process.stderr.write(`GENERATION_LEASE_LOST task=${task.id}\\n`);
+      }
+    }).catch(error => {
+      process.stderr.write(`GENERATION_LEASE_RENEW_WARNING task=${task.id}: ${error instanceof Error ? error.message : String(error)}\\n`);
+    });
+  }, 10 * 60 * 1000);
+  heartbeat.unref?.();
   try {
     if (!task.payload?.spec || !['ANDROID', 'WEBSITE'].includes(task.payload.platform)) {
       throw new Error('Generation task payload is missing an approved PRD or supported platform');
@@ -124,6 +139,7 @@ async function processOne(): Promise<boolean> {
     });
     if (!upload.ok) throw new Error(`Private source archive upload failed (${upload.status})`);
 
+    if (leaseLost) throw new Error('BANJAR generation lease was lost before source archive completion');
     const completed = await rpc<boolean>('motaweri_complete_generation', {
       p_task_id: task.id,
       p_lease_token: lease,
@@ -201,6 +217,7 @@ async function processOne(): Promise<boolean> {
     process.stderr.write(`GENERATION_FAILED task=${task.id}: ${message.slice(0, 500)}\n`);
     return true;
   } finally {
+    clearInterval(heartbeat);
     if (workspace) fs.rmSync(workspace, { recursive: true, force: true });
   }
 }
