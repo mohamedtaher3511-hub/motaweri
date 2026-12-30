@@ -133,7 +133,18 @@ jobs:
         env:
           E2E_SERVER_URL: http://127.0.0.1:3000
           E2E_TIMEOUT_MS: '480000'
-        run: npx tsx tests/e2e-website.ts
+          E2E_ARTIFACT_DIR: ${{ runner.temp }}/motaweri-e2e-website-artifacts
+        run: |
+          mkdir -p "$E2E_ARTIFACT_DIR"
+          npx tsx tests/e2e-website.ts
+
+      - name: Upload verified Website E2E artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: motaweri-e2e-website-dist
+          path: ${{ runner.temp }}/motaweri-e2e-website-artifacts/
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Collect container logs on failure
         if: failure()
