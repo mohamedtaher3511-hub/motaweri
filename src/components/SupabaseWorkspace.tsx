@@ -267,8 +267,8 @@ export const SupabaseWorkspace: React.FC = () => {
     if (!selected || !messageText.trim()) return;
     setBusy(true); setError('');
     try {
-      const result = await api<{ message: ChatMessage; banjar: ChatMessage }>(`/api/v2/projects/${encodeURIComponent(selected.id)}/messages`, {
-        method: 'POST', body: JSON.stringify({ text: messageText.trim() }),
+      const result = await api<{ message: ChatMessage; banjar: ChatMessage }>('/functions/v1/workspace-action', {
+        method: 'POST', body: JSON.stringify({ action: 'send-message', projectId: selected.id, text: messageText.trim() }),
       });
       setMessages((items) => [...items, result.message, result.banjar]);
       setMessageText('');
@@ -281,10 +281,12 @@ export const SupabaseWorkspace: React.FC = () => {
     if (!selected) return;
     setBusy(true); setError('');
     try {
-      const result = await api<{ project: Project; message: ChatMessage }>(
-        `/api/v2/projects/${encodeURIComponent(selected.id)}/quote`,
-        { method: 'POST', body: JSON.stringify({ amountUsd: Number(quoteAmount), featuresSummary: quoteSummary }) },
-      );
+      const result = await api<{ project: Project; message: ChatMessage }>('/functions/v1/workspace-action', {
+        method: 'POST', body: JSON.stringify({
+          action: 'issue-vip-quote', projectId: selected.id,
+          amountUsd: Number(quoteAmount), featuresSummary: quoteSummary,
+        }),
+      });
       setProjects((items) => items.map((item) => item.id === result.project.id ? result.project : item));
       setSelected(result.project);
       setMessages((items) => [...items, result.message]);
@@ -295,9 +297,9 @@ export const SupabaseWorkspace: React.FC = () => {
 
   const approveVipQuote = async () => {
     if (!selected) return;
-    setBusy(true); setError('');
-    try {
-      const result = await api<{ project: Project; message: ChatMessage }>(
+      const result = await api<{ project: Project; message: ChatMessage }>('/functions/v1/workspace-action', {
+        method: 'POST', body: JSON.stringify({ action: 'approve-vip-quote', projectId: selected.id }),
+      });
         `/api/v2/projects/${encodeURIComponent(selected.id)}/quote/approve`, { method: 'POST' },
       );
       setProjects((items) => items.map((item) => item.id === result.project.id ? result.project : item));
@@ -310,13 +312,13 @@ export const SupabaseWorkspace: React.FC = () => {
 
   const generatePrd = async () => {
     if (!selected || !prdAnswers.trim()) return;
-    setBusy(true); setError('');
-    try {
       const result = await api<{
         spec: { spec: ProjectSpec; status: 'PRD_READY' | 'APPROVED'; approved_at: string | null };
         message: ChatMessage;
-      }>(`/api/v2/projects/${encodeURIComponent(selected.id)}/spec`, {
+      }>('/functions/v1/workspace-action', {
         method: 'POST',
+        body: JSON.stringify({ action: 'generate-prd', projectId: selected.id, answers: { customerNotes: prdAnswers.trim() } }),
+      });
         body: JSON.stringify({ answers: { customerNotes: prdAnswers.trim() } }),
       });
       setProjectSpec(result.spec);
@@ -329,10 +331,12 @@ export const SupabaseWorkspace: React.FC = () => {
 
   const approvePrd = async () => {
     if (!selected || !projectSpec || projectSpec.status !== 'PRD_READY') return;
-    setBusy(true); setError('');
-    try {
       const result = await api<{
         spec: { spec: ProjectSpec; status: 'PRD_READY' | 'APPROVED'; approved_at: string | null };
+        message: ChatMessage;
+      }>('/functions/v1/workspace-action', {
+        method: 'POST', body: JSON.stringify({ action: 'approve-prd', projectId: selected.id }),
+      });
         message: ChatMessage;
       }>(`/api/v2/projects/${encodeURIComponent(selected.id)}/spec/approve`, { method: 'POST' });
       setProjectSpec(result.spec);
