@@ -4,7 +4,7 @@ set -Eeuo pipefail
 # Deploy MOTAWERI's committed database migrations and Edge Functions.
 # Secrets are read from this local shell and never printed or committed.
 
-required=(SUPABASE_ACCESS_TOKEN SUPABASE_PROJECT_REF SUPABASE_URL SUPABASE_ANON_KEY SUPABASE_SERVICE_ROLE_KEY MOTAWERI_GITHUB_TOKEN MOTAWERI_ALLOWED_ORIGIN GEMINI_API_KEY)
+required=(SUPABASE_ACCESS_TOKEN SUPABASE_DB_PASSWORD SUPABASE_PROJECT_REF SUPABASE_URL SUPABASE_ANON_KEY SUPABASE_SERVICE_ROLE_KEY MOTAWERI_GITHUB_TOKEN MOTAWERI_ALLOWED_ORIGIN GEMINI_API_KEY)
 missing=()
 for name in "${required[@]}"; do
   if [[ -z "${!name:-}" ]]; then missing+=("$name"); fi
@@ -32,10 +32,10 @@ echo "Checking GitHub CLI authentication..."
 gh auth status >/dev/null
 
 echo "Linking Supabase project..."
-supabase link --project-ref "$SUPABASE_PROJECT_REF"
+supabase link --project-ref "$SUPABASE_PROJECT_REF" --password "$SUPABASE_DB_PASSWORD"
 
 echo "Applying committed database migrations..."
-supabase db push --linked
+supabase db push --linked --password "$SUPABASE_DB_PASSWORD"
 
 echo "Deploying authenticated Edge Functions..."
 supabase functions deploy create-project
