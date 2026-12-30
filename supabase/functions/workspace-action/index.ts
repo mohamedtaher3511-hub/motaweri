@@ -112,15 +112,47 @@ Deno.serve(async (req: Request) => {
   if (action === "send-message") {
     const body = text(input.text, 4000);
     if (!body) return json(400, { error: "Message text is required" }, origin);
+    const geminiKey = Deno.env.get("GEMINI_API_KEY") || "";
+    if (!geminiKey || geminiKey === "MY_GEMINI_API_KEY") return json(503, { error: "BANJAR AI is not configured: add GEMINI_API_KEY to Supabase Edge Function secrets" }, origin);
+    const model = Deno.env.get("BANJAR_GEMINI_MODEL") || "gemini-2.5-flash";
+    const consultationSchema = {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          id: { type: "STRING" }, question: { type: "STRING" },
+          category: { type: "STRING", enum: ["features", "design", "architecture", "monetization"] },
+          options: { type: "ARRAY", items: { type: "STRING" } },
+        },
+        required: ["id", "question", "category", "options"],
+      },
+    };
+    let consultation: Array<{ id: string; question: string; category: string; options: string[] }>;
+    try {
+      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: "You are BANJAR, the software architect for MOTAWERI. Ask three precise Arabic consultation questions tailored to the project and user message. Return only JSON." }] },
+          contents: [{ role: "user", parts: [{ text: `Project: ${project.title}. Description: ${project.description}. Platform: ${project.platform}. Client message: ${body}` }] }],
+          generationConfig: { responseMimeType: "application/json", responseSchema: consultationSchema, temperature: 0.3 },
+        }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) return json(response.status === 429 ? 429 : 502, { error: "BANJAR AI consultation failed; check model access and API quota" }, origin);
+      const raw = payload?.candidates?.[0]?.content?.parts?.map((p: { text?: string }) => p.text || "").join("") || "";
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed) || parsed.length < 1 || parsed.length > 6
+        || parsed.some((q: any) => typeof q.question !== "string" || !Array.isArray(q.options) || q.options.length < 2)) {
+        throw new Error("Invalid consultation response");
+      }
+      consultation = parsed;
+    } catch {
+      return json(502, { error: "BANJAR could not create valid consultation questions; retry after checking AI configuration." }, origin);
+    }
     const message = await saveMessage(profile.role === "OWNER" ? "OWNER" : "USER", body);
-    const consultation = [
-      { id: "q1", question: "ما أهم ثلاث وظائف يجب أن ينفذها المشروع؟", category: "features", options: ["إدارة البيانات والمحتوى", "حسابات المستخدمين والصلاحيات", "البحث والإشعارات"] },
-      { id: "q2", question: "ما شكل الواجهة وتجربة الاستخدام المطلوبة؟", category: "design", options: ["عصري داكن", "فاتح وبسيط", "ألوان وهوية مخصصة"] },
-      { id: "q3", question: "هل يحتاج المشروع إلى حسابات أو تخزين سحابي أو دفع؟", category: "architecture", options: ["حسابات وتخزين سحابي", "استخدام محلي دون حسابات", "دفع إلكتروني وتكاملات خارجية"] },
-    ];
     const banjar = await saveMessage("BANJAR",
-      `أنا بَنْجَر. سنحدد المتطلبات قبل إنشاء وثيقة PRD أو بدء البناء. أجب عن الأسئلة التالية:\n\n${consultation.map((q, i) => `${i + 1}. ${q.question}\n• ${q.options.join("\n• ")}`).join("\n\n")}`,
-      { type: "CONSULTATION_QUESTIONS", origin: "edge-function", questions: consultation });
+      `أنا بَنْجَر. لن أبدأ البناء قبل اكتمال المتطلبات واعتماد وثيقة PRD. أجب عن أسئلة الاستشارة التالية:\n\n${consultation.map((q, i) => `${i + 1}. ${q.question}\n• ${q.options.join("\n• ")}`).join("\n\n")}`,
+      { type: "CONSULTATION_QUESTIONS", origin: "gemini", model, questions: consultation });
     return json(201, { message, banjar }, origin);
   }
 
