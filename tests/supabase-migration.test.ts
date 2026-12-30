@@ -450,3 +450,8 @@ check("BANJAR consultation questions are generated from the project and user mes
   && workspaceAction.includes("Client message:")
   && workspaceAction.includes('origin: "gemini"')
   && workspaceAction.includes("GEMINI_API_KEY"));
+
+check("workspace action Edge Function validates caller JWT itself after CORS preflight",
+  read("supabase/config.toml").includes("[functions.workspace-action]")
+  && read("supabase/config.toml").includes("verify_jwt = false")
+  && workspaceAction.includes("auth.getUser()"));
