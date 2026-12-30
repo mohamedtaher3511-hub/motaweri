@@ -443,3 +443,10 @@ check("workspace UI routes chat, VIP quote, PRD generation and approval through 
 check("Gemini secret is configured for Supabase Edge Functions by both deployment helpers",
   read(".github/workflows/deploy-supabase.yml").includes('"GEMINI_API_KEY=$GEMINI_API_KEY"')
   && read("scripts/deploy-supabase.sh").includes('"GEMINI_API_KEY=$GEMINI_API_KEY"'));
+
+check("BANJAR consultation questions are generated from the project and user message using Gemini",
+  workspaceAction.includes('action === "send-message"')
+  && workspaceAction.includes("consultationSchema")
+  && workspaceAction.includes("Client message:")
+  && workspaceAction.includes('origin: "gemini"')
+  && workspaceAction.includes("GEMINI_API_KEY"));
