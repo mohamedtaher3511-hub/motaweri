@@ -7,3 +7,6 @@ project_id = "motaweri"
 
 [functions.workspace-read]
 verify_jwt = false
+
+[functions.workspace-action]
+verify_jwt = false
