@@ -24,6 +24,16 @@ interface ProjectJobStatus {
   created_at: string;
   updated_at: string;
 }
+interface GenerationTaskStatus {
+  id: string;
+  status: string;
+  attempts: number;
+  max_attempts: number;
+  last_error: string | null;
+  build_job_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
 
 const SESSION_KEY = 'motaweri.supabase.session.v1';
 
@@ -63,6 +73,7 @@ export const SupabaseWorkspace: React.FC = () => {
   const [selected, setSelected] = useState<Project | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [jobs, setJobs] = useState<ProjectJobStatus[]>([]);
+  const [generationTask, setGenerationTask] = useState<GenerationTaskStatus | null>(null);
   const [artifacts, setArtifacts] = useState<ProjectArtifact[]>([]);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -197,6 +208,22 @@ export const SupabaseWorkspace: React.FC = () => {
     };
     void loadJobs();
     const interval = window.setInterval(() => void loadJobs(), 5000);
+    return () => { active = false; window.clearInterval(interval); };
+  }, [api, selected?.id, session?.access_token]);
+
+  useEffect(() => {
+    if (!session || !selected) { setGenerationTask(null); return; }
+    let active = true;
+    const loadGeneration = async () => {
+      try {
+        const row = await api<GenerationTaskStatus | null>(workspaceEndpoint('generation', selected.id));
+        if (active) setGenerationTask(row);
+      } catch (reason) {
+        if (active) setError(reason instanceof Error ? reason.message : 'تعذر تحميل حالة توليد BANJAR');
+      }
+    };
+    void loadGeneration();
+    const interval = window.setInterval(() => void loadGeneration(), 5000);
     return () => { active = false; window.clearInterval(interval); };
   }, [api, selected?.id, session?.access_token]);
 
@@ -466,6 +493,14 @@ export const SupabaseWorkspace: React.FC = () => {
                 <label className="block text-sm">نطاق العمل والمميزات<textarea required minLength={10} maxLength={1000} rows={3} value={quoteSummary} onChange={(e) => setQuoteSummary(e.target.value)} className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 p-2"/></label>
                 <button disabled={busy} className="w-full rounded-xl bg-amber-500 p-3 font-bold text-slate-950 disabled:opacity-50">إرسال عرض السعر للعميل</button>
               </form>}
+            </div>}
+            {generationTask && <div className="border-b border-slate-800 bg-slate-950/60 p-4">
+              <div className="flex items-center justify-between gap-2 text-sm">
+                <b>حالة توليد BANJAR: {({ GENERATION_QUEUED: 'في قائمة الانتظار', GENERATING: 'جارٍ إنشاء ملفات المصدر', SOURCE_READY: 'اكتمل توليد المصدر', FAILED: 'فشل التوليد', CANCELLED: 'أُلغي التوليد' } as Record<string, string>)[generationTask.status] || generationTask.status}</b>
+                <span className="text-xs text-slate-400">{generationTask.attempts}/{generationTask.max_attempts} محاولات</span>
+              </div>
+              {generationTask.last_error && <p className="mt-2 text-xs text-rose-300">{generationTask.last_error}</p>}
+              {generationTask.build_job_id && <p className="mt-2 text-xs text-emerald-300">تم إنشاء مهمة البناء: {generationTask.build_job_id}</p>}
             </div>}
             {jobs[0] && <div className="border-b border-slate-800 bg-slate-950/60 p-4">
               <div className="mb-2 flex items-center justify-between gap-2 text-sm">
