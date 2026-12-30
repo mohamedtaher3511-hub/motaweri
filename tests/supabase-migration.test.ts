@@ -455,3 +455,8 @@ check("workspace action Edge Function validates caller JWT itself after CORS pre
   read("supabase/config.toml").includes("[functions.workspace-action]")
   && read("supabase/config.toml").includes("verify_jwt = false")
   && workspaceAction.includes("auth.getUser()"));
+
+check("manual Supabase deployment requires the database password and passes it non-interactively",
+  read("scripts/deploy-supabase.sh").includes("SUPABASE_DB_PASSWORD")
+  && read("scripts/deploy-supabase.sh").includes('supabase link --project-ref "$SUPABASE_PROJECT_REF" --password "$SUPABASE_DB_PASSWORD"')
+  && read("scripts/deploy-supabase.sh").includes('supabase db push --linked --password "$SUPABASE_DB_PASSWORD"'));
