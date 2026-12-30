@@ -51,6 +51,7 @@ supabase secrets set \
   "MOTAWERI_GITHUB_TOKEN=$MOTAWERI_GITHUB_TOKEN" \
   "MOTAWERI_GITHUB_REPOSITORY=$repo" \
   "MOTAWERI_ALLOWED_ORIGIN=$MOTAWERI_ALLOWED_ORIGIN"
+  "GEMINI_API_KEY=$GEMINI_API_KEY"
 
 echo "Configuring GitHub Actions worker secrets..."
 printf '%s' "$SUPABASE_URL" | gh secret set SUPABASE_URL --repo "$repo"
